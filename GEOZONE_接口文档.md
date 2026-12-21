@@ -168,6 +168,24 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 **响应 200：** `{ "restored_objects": 12, "conflicts": [] }`（冲突对象以乐观锁语义返回，由调用方确认）。
 
+### 4.9 GET /api/v1/workspaces — 我的空间列表（认证）
+
+**200 items[]：** `{ "id", "name", "type": "personal|team", "role": "owner|editor|viewer", "member_count", "created_at" }`（个人空间注册时自动创建）。
+
+### 4.10 POST /api/v1/workspaces — 创建团队空间（认证）
+
+请求：`{ "name" }` → **201**（创建者为 owner，写 workspace_members）。
+
+### 4.11 GET/POST /api/v1/workspaces/{workspace_id}/members — 成员管理
+
+- GET（本空间成员）：`[{ "user_id", "username", "nickname", "role", "created_at" }]`
+- POST（owner）：`{ "username_or_email", "role": "editor|viewer" }` → **201**；**错误：** `GRANTEE_NOT_FOUND`（用户不存在）、`PERMISSION_REDUNDANT`（已是成员）。
+
+### 4.12 PATCH/DELETE /api/v1/workspaces/{workspace_id}/members/{user_id}（owner）
+
+- PATCH：`{ "role": "editor|viewer" }`（owner 角色不可降级自己）
+- DELETE → **204**（移除成员；其已授权 ACL 同步失效，缓存按 6.2 规则清除）。
+
 ---
 
 ## 5. 区域
@@ -233,6 +251,18 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 - 基本信息可直接修改；**attributes 仅允许追加或修改 label/options**，修改 key/field_type/required 必须 `bump_schema_version: true`（旧数据按历史版本解释，详细设计 3.3.2）。
 
 ### 7.4 DELETE /api/v1/object-types/{type_id}（manage，无对象引用）→ 204
+
+### 7.5 GET /api/v1/templates — 可用模板列表（认证）
+
+查询：`?workspace_id=`。**200：** 平台模板 + 我的/团队模板 `[{ "id", "name", "workspace_id", "source_project_id", "created_at" }]`（概要 4.4 模板与复用）。
+
+### 7.6 POST /api/v1/templates — 从项目保存模板（该项目的 edit 权限）
+
+请求：`{ "name", "workspace_id", "source_project_id" }` → **201**。服务端从事务内提取源项目的对象类型、字段定义、图层与样式快照为 payload（详细设计 map_templates）。
+
+### 7.7 DELETE /api/v1/templates/{template_id}（模板属主或 workspace owner）→ 204
+
+> 应用模板：创建项目时传 `template_id`（见 4.2），服务端将 payload 中的类型/字段/图层复制进新项目。
 
 ---
 
@@ -349,13 +379,15 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 （幂等与冲突语义见详细设计 5.4。）
 
+> **在线批量管理复用本端点**：批量更新标签/图层、批量删除等"对象批量管理"（概要第三阶段）与离线同步共用同一操作语义（action + base_version），客户端无需区分在线/离线场景。
+
 ---
 
 ## 9. 建筑与楼层
 
 ### 9.1 POST /api/v1/projects/{project_id}/buildings（edit）
 
-请求：`{ "name", "building_type"?, "geometry"?: <GeoJSON Polygon 或点>, "description?" }` → **201：** 建筑对象（含 `building_id` 与默认属性表）。
+请求：`{ "name", "building_type"?, "geometry"?: <GeoJSON Polygon 或点>, "description"?, "visibility"?: "private|shared|public" }` → **201：** 建筑对象（含 `building_id` 与默认属性表；建筑入口为 building_entrance 类型的子对象，走 8.2）。
 
 ### 9.2 GET /api/v1/buildings/{building_id}（view）
 
@@ -389,7 +421,9 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ### 10.1 POST /api/v1/floors/{floor_id}/spaces（edit）
 
-请求：`{ "name", "space_type": "room|corridor|shop|public_area", "local_geometry": <GeoJSON, 楼层本地坐标> }` → **201**（服务端自动派生 WGS84 geom）。
+请求：`{ "name", "space_type": "room|corridor|shop|public_area（建议值，可扩展）", "local_geometry": <GeoJSON, 楼层本地坐标> }` → **201**（服务端自动派生 WGS84 geom）。
+
+> **自定义室内区域**（设备区、消防分区等）走 **8.2 通用对象创建**：自定义 object_type（geometry_kind=polygon）+ `floor_id` + `local_geometry`，不经本端点；默认不参与导航。
 
 ### 10.2 PATCH /api/v1/spaces/{space_id}（edit）：`{ "name?", "space_type?", "local_geometry?", "expected_version" }`
 
@@ -401,6 +435,12 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 请求：`{ "space_a_id", "space_b_id", "connection_type"?: "walkable", "is_open"? }` → **201**。
 **错误：** `CONNECTION_CROSS_FLOOR`（校验两端同层——详细设计 3.3.3）。
+
+同层连接的读取与维护：
+
+- `GET /api/v1/floors/{floor_id}/connections`（view）→ 该层连接列表 `[{ "id", "space_a_id", "space_b_id", "connection_type", "is_open" }]`
+- `PATCH /api/v1/connections/{connection_id}`（edit）：`{ "is_open"? }` → **200**
+- `DELETE /api/v1/connections/{connection_id}`（edit）→ **204**
 
 ### 10.5 POST /api/v1/buildings/{building_id}/connectors — 跨层连接器（edit）
 
@@ -482,13 +522,19 @@ origin/destination 支持 `object`（含室内 Space/POI）或 `coord`（WGS84�
 
 请求：`{ "name", "travel_mode", "points": [{"lat","lng","floor_id"?}] }`；`is_navigable` 恒为 false 由服务端控制。
 
+### 12.3 GET /api/v1/navigation/history（认证，分页）— 我的导航记录
+
+**200 items[]：** `{ "id", "request": {…}, "result_summary": { "distance_m": 512 }, "created_at" }`。每次 12.1 规划成功自动落一条记录（详细设计 4.5）。
+
+### 12.4 DELETE /api/v1/navigation/history/{history_id}（本人）→ 204
+
 ---
 
 ## 13. 收藏
 
-- `GET /api/v1/favorites`（分页，含对象摘要）
-- `POST /api/v1/favorites`：`{ "object_id" }` → **201** / 重复返回 200（幂等）
-- `DELETE /api/v1/favorites/{object_id}` → **204**
+- `GET /api/v1/favorites?target_type=`（分页，含目标摘要；target_type：object/route/region，对应概要"收藏地点、常用地址和收藏路线"）
+- `POST /api/v1/favorites`：`{ "target_type": "object|route|region", "target_id": "…" }` → **201** / 重复返回 200（幂等）
+- `DELETE /api/v1/favorites/{target_type}/{target_id}` → **204**
 
 ---
 
@@ -514,7 +560,9 @@ origin/destination 支持 `object`（含室内 Space/POI）或 `coord`（WGS84�
 
 ### 15.1 POST /api/v1/projects/{project_id}/exports（edit）
 
-请求：`{ "format": "geojson", "include": ["objects", "floors", "connectors"] }` → **202：** `{ "task_id": "…" }`。
+请求：`{ "format": "geojson", "include": ["objects", "floors", "connectors"], "region_id"? }` → **202：** `{ "task_id": "…" }`。
+
+> **离线包**：指定 `region_id` 按区域导出，产物含 GeoJSON 数据与附件清单，供客户端离线编辑与同步使用（概要 9.8）。
 
 ### 15.2 POST /api/v1/projects/{project_id}/imports（edit）
 
@@ -608,7 +656,7 @@ approve：写入公共地图（对象 status=published, visibility=public，生�
 | object status | draft / pending_review / published / archived |
 | field_type | text/number/datetime/enum_single/enum_multi/bool/image/file/phone/relation/longtext |
 | geometry_kind | point / line / polygon / any |
-| space_type | room / corridor / shop / public_area |
+| space_type | room / corridor / shop / public_area（基础导航空间分类，建议值可扩展；自定义室内区域用自定义 object_type，见 8.2/10.1） |
 | connector_type | stairs / elevator / escalator / ramp |
 | direction | two_way / one_way_forward / one_way_backward |
 | contribution status | draft / submitted / rejected / published / withdrawn |

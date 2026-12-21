@@ -170,12 +170,13 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | role | varchar(16) | NOT NULL | owner / editor / viewer |
 | created_at | timestamptz | | |
 
-**favorites — 收藏**（新增，支撑概要设计 §8 收藏导航）
+**favorites — 收藏**（多态：地点/常用地址/收藏路线，对应概要设计 §8）
 
 | 列 | 类型 | 约束 | 说明 |
 |---|---|---|---|
 | user_id | uuid | PK,FK | 联合主键 |
-| object_id | uuid | PK,FK→map_objects | 联合主键 |
+| target_type | varchar(16) | PK | object / route / region |
+| target_id | uuid | PK | 目标 ID（多态，应用层校验目标存在性） |
 | created_at | timestamptz | | |
 
 #### 3.3.2 地图结构（室外）
@@ -309,6 +310,29 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | is_navigable | boolean | NOT NULL DEFAULT false | 手绘路线默认不可导航（概要设计 §4.4） |
 | created_by / created_at / updated_at / deleted_at | | | |
 
+**map_templates — 用户模板（概要 4.4"模板与复用"落地）**
+
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | uuid | PK | |
+| workspace_id | uuid | FK NULL | NULL=平台模板；否则个人/团队模板 |
+| name | varchar(64) | NOT NULL | |
+| payload | jsonb | NOT NULL | 对象类型+字段定义+图层+样式快照（从源项目提取） |
+| source_project_id | uuid | FK NULL | 模板来源项目 |
+| created_by / created_at | | | |
+
+项目创建时以 template_id 应用模板：事务内将 payload 中的类型/字段/图层复制进新项目（接口 4.2、7.5~7.7）。
+
+**navigation_history — 导航历史（概要 7：第一版保留历史与轨迹记录）**
+
+| 列 | 类型 | 约束 | 说明 |
+|---|---|---|---|
+| id | uuid | PK | |
+| user_id | uuid | FK NOT NULL, idx | |
+| request | jsonb | NOT NULL | origin/destination/travel_mode 快照 |
+| result_summary | jsonb | | distance_m、途经建筑/楼层摘要 |
+| created_at | timestamptz | NOT NULL, idx | |
+
 #### 3.3.3 室内结构
 
 **buildings — 建筑**
@@ -320,7 +344,7 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | address | varchar(255) | | |
 | created_at / updated_at | | | |
 
-> 建筑几何与名称在 map_objects；本表只存建筑专业属性。建筑入口=类型为 `building_entrance` 的 map_objects（point, parent_id=建筑）。
+> 建筑几何、名称与可见权限在 map_objects；本表只存建筑专业属性。建筑入口=类型为 `building_entrance` 的 map_objects（point, parent_id=建筑）。
 
 **floors — 楼层**
 
@@ -331,6 +355,7 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | name | varchar(32) | NOT NULL | 自由命名（B2/1F…） |
 | level_index | integer | NOT NULL | 排序与相邻楼层判断（概要设计 5.3），B2=-2,1F=1 |
 | plane_size | jsonb | | `{width_m, height_m}` 楼层平面尺寸 |
+| height_m | numeric(6,2) | NULL | 楼层高度辅助属性（概要设计 3.3：可选存储，不作三维建模依赖） |
 | anchor | jsonb | NOT NULL | 本地→WGS84 仿射变换 `{a,b,c,d,e,f}` 或控制点对 `[{local:{x,y}, global:{lat,lng}},…2+]` |
 | base_attachment_id | uuid | FK→attachments NULL | 参考底图 |
 | version | integer | NOT NULL DEFAULT 1 | 乐观锁 |
@@ -345,8 +370,10 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 |---|---|---|---|
 | object_id | uuid | PK,FK→map_objects | 几何在 map_objects.local_geom |
 | floor_id | uuid | FK NOT NULL | |
-| space_type | varchar(16) | NOT NULL | room/corridor/shop/public_area |
+| space_type | varchar(16) | NOT NULL | 基础导航空间分类：room/corridor/shop/public_area（建议值，非封闭枚举） |
 | area_m2 | numeric(10,2) | | 冗余缓存，编辑时计算 |
+
+> **自定义室内区域**（概要设计 5.3）：设备区、消防分区、办公区等用户自定义命名空间**不使用 spaces 表**，而是以自定义 object_types（geometry_kind=polygon）的 map_objects 表达（floor_id + local_geom，走接口 8.2 通用对象创建）。spaces 表仅承载参与室内导航的基础空间（需门与连接关系）；自定义区域默认不参与导航，符合"绘制自由、计算有规则"。space_type 为建议值而非封闭枚举，新增分类无需迁移。
 
 **doors — 门/出入口**
 
@@ -535,14 +562,14 @@ spatial/ navigation/ 为 services 可调用的领域库，不反向依赖 api。
 | 模块（api+service+repo） | 主要表 | 关键服务 |
 |---|---|---|
 | auth | users, refresh_tokens | 注册/登录/刷新轮换/登出 |
-| projects | workspaces, map_projects | 项目 CRUD、归档 |
+| projects | workspaces, workspace_members, map_projects | 项目 CRUD、归档；工作空间与成员管理（接口 4.9~4.12） |
 | regions | regions | 区域树 CRUD |
 | layers | map_layers | 图层 CRUD 与排序 |
-| object_types | object_types, attribute_definitions | 类型与字段模板、字段结构版本 |
+| object_types | object_types, attribute_definitions, map_templates | 类型与字段定义、字段结构版本；模板保存与复用（接口 7.5~7.7） |
 | objects | map_objects, roads, routes | 对象 CRUD（乐观锁）、bbox 分块查询、批量；专业表（roads/buildings/spaces/doors）读写经 objects 聚合为 `professional` 子对象（接口 8.x），connectors 走 indoor 专门接口 |
 | indoor | buildings, floors, spaces, doors, connectors, connections | 楼宇/楼层/室内编辑、锚定计算 |
 | search | map_objects | 名称/标签/自定义字段检索（权限过滤在 SQL） |
-| navigation | 运行时图 | 路径规划（4.5） |
+| navigation | 运行时图, navigation_history | 路径规划（4.5）；规划成功自动落历史（接口 12.3/12.4） |
 | contributions | contributions, reviews | 提交/审核状态机 |
 | sharing | permissions | ACL CRUD |
 | attachments | attachments | 预签名直传直下 |
@@ -565,7 +592,9 @@ spatial/ navigation/ 为 services 可调用的领域库，不反向依赖 api。
    - 室外边：roads.node_refs 拓扑（仅 verified 或 status=published 的 road 参与默认规划）。
 2. **算法**：networkx 最短路（Dijkstra/A*）起步；图规模超阈值再评估 pgRouting（概要设计 9.11）。
 3. **成本**：默认距离；楼梯/坡道附加系数；travel_mode 过滤 access_mode/direction。
-4. **失效**：indoor/objects 写路径在事务提交后发送缓存失效。
+4. **重规划**：偏航重规划由客户端重新调用规划接口实现（接口 12.1），服务端保持无状态；路线限制（access_mode/direction/accessible_only）在图遍历成本计算时生效。
+5. **历史记录**：规划成功后写入 navigation_history（请求快照+结果摘要），写失败不阻塞响应。
+6. **失效**：indoor/objects 写路径在事务提交后发送缓存失效。
 
 ### 4.6 tasks 模块（异步）
 
@@ -856,5 +885,8 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 | 5 | connectors 用 floor_ids/pos 表达，不落 nav 节点表 | 图运行时构建（4.5），符合概要 5.3"组合成导航图" |
 | 6 | 新增 object_versions 表（复查补） | edit_logs 仅存审计摘要，无法支撑恢复；本表是对象级恢复（接口 8.7）、项目级回滚（4.8）与 map_versions.manifest 的数据基础 |
 | 7 | regions/map_layers/floors 补 version 列（复查补） | 接口 PATCH 的 expected_version 需要独立表乐观锁；专业表复用 map_objects.version |
+| 8 | 新增 map_templates 表（覆盖核对补） | 概要 4.4"用户保存模板并复用"需要持久化；原仅有平台模板 |
+| 9 | 新增 navigation_history 表（覆盖核对补） | 概要 7"第一版保留导航历史与轨迹记录"落地 |
+| 10 | favorites 改多态 target_type/target_id（覆盖核对补） | 概要收藏含地点、常用地址与收藏路线；routes/regions 为独立表，单 object_id 无法表达 |
 
 **冲突时以概要设计为准的原则不变；以上差异均为"细化不违背"。**
