@@ -86,7 +86,15 @@ class AccountFactory:
                 ).scalar()
                 if uid is None:
                     continue
+                self._delete_projects(conn, uid)
+                conn.execute(
+                    text("DELETE FROM permissions WHERE created_by = :uid"), {"uid": uid}
+                )
                 conn.execute(text("DELETE FROM refresh_tokens WHERE user_id = :uid"), {"uid": uid})
+                conn.execute(text("DELETE FROM favorites WHERE user_id = :uid"), {"uid": uid})
+                conn.execute(
+                    text("DELETE FROM navigation_history WHERE user_id = :uid"), {"uid": uid}
+                )
                 conn.execute(
                     text(
                         "DELETE FROM workspace_members WHERE user_id = :uid OR workspace_id IN "
@@ -108,3 +116,41 @@ class AccountFactory:
                 redis.delete(key)
         except Exception:  # noqa: BLE001 - 清理失败不影响测试结论
             pass
+
+    @staticmethod
+    def _delete_projects(conn: Any, uid: str) -> None:
+        """删除用户名下/其空间内项目的全部关联数据（按外键依赖倒序）。"""
+        pids = (
+            "SELECT id FROM map_projects WHERE created_by = :uid OR workspace_id IN "
+            "(SELECT id FROM workspaces WHERE owner_id = :uid)"
+        )
+        object_ids = f"SELECT id FROM map_objects WHERE project_id IN ({pids})"
+        floor_ids = (
+            "SELECT id FROM floors WHERE building_id IN "
+            f"(SELECT object_id FROM buildings WHERE object_id IN ({object_ids}))"
+        )
+        params = {"uid": uid}
+        statements = [
+            f"DELETE FROM connections WHERE floor_id IN ({floor_ids})",
+            f"DELETE FROM doors WHERE object_id IN ({object_ids}) OR floor_id IN ({floor_ids})",
+            f"DELETE FROM spaces WHERE object_id IN ({object_ids})",
+            f"DELETE FROM connectors WHERE object_id IN ({object_ids})",
+            f"DELETE FROM floors WHERE id IN ({floor_ids})",
+            f"DELETE FROM buildings WHERE object_id IN ({object_ids})",
+            f"DELETE FROM roads WHERE object_id IN ({object_ids})",
+            f"DELETE FROM edit_logs WHERE object_id IN ({object_ids}) OR user_id = :uid",
+            f"DELETE FROM object_versions WHERE object_id IN ({object_ids})",
+            f"UPDATE map_objects SET parent_id = NULL WHERE project_id IN ({pids})",
+            f"DELETE FROM map_objects WHERE project_id IN ({pids})",
+            "DELETE FROM attribute_definitions WHERE object_type_id IN "
+            f"(SELECT id FROM object_types WHERE project_id IN ({pids}))",
+            f"DELETE FROM object_types WHERE project_id IN ({pids})",
+            f"DELETE FROM map_layers WHERE project_id IN ({pids})",
+            f"UPDATE regions SET parent_id = NULL WHERE project_id IN ({pids})",
+            f"DELETE FROM regions WHERE project_id IN ({pids})",
+            f"DELETE FROM map_versions WHERE project_id IN ({pids})",
+            f"DELETE FROM map_templates WHERE source_project_id IN ({pids}) OR created_by = :uid",
+            f"DELETE FROM map_projects WHERE id IN ({pids})",
+        ]
+        for sql in statements:
+            conn.execute(text(sql), params)

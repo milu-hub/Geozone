@@ -134,13 +134,18 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 查询：`?workspace_id=&q=&page=&page_size=&mine=true|false`（mine=仅我创建）。
 
-**200 items[]：**
+**200（分页信封，见 1.4）：**
 
 ```json
 {
-  "id": "0192…", "workspace_id": "0191…", "name": "我的村庄",
-  "description": "", "status": "active", "role": "editor",
-  "object_count": 132, "created_by": "0192…", "created_at": "…", "updated_at": "…"
+  "items": [
+    {
+      "id": "0192…", "workspace_id": "0191…", "name": "我的村庄",
+      "description": "", "status": "active", "role": "editor",
+      "object_count": 132, "created_by": "0192…", "created_at": "…", "updated_at": "…"
+    }
+  ],
+  "page": 1, "page_size": 20, "total": 1
 }
 ```
 
@@ -162,11 +167,15 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 请求：`{ "description": "v1 校园数据" }` → **201**：`{ "id", "version_no": 3, "created_at" }`（快照语义见详细设计 5.8）。
 
-### 4.7 GET /api/v1/projects/{project_id}/versions — 版本列表（view）
+### 4.7 GET /api/v1/projects/{project_id}/versions — 版本列表（view，分页）
+
+查询：`?page=&page_size=`。
+**200（分页信封）：** `items[]` 为 `{ "id", "project_id", "version_no", "source", "description", "created_by", "created_at" }`，按 `version_no` 倒序。
 
 ### 4.8 POST /api/v1/projects/{project_id}/versions/{version_no}/restore — 回滚（manage）
 
-**响应 200：** `{ "restored_objects": 12, "conflicts": [] }`（冲突对象以乐观锁语义返回，由调用方确认）。
+**响应 200：** `{ "restored_objects": 12, "conflicts": [ { "object_id", "reason", "target_version", "current_version" } ] }`
+（恢复按 manifest 逐对象重放 `object_versions` 快照：生成新版本号（当前+1）并写 edit_logs(action=rollback)；对象缺失/快照缺失等进入 conflicts，不影响其余对象恢复。）
 
 ### 4.9 GET /api/v1/workspaces — 我的空间列表（认证）
 

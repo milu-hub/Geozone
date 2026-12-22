@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.api.auth import router as auth_router
+from app.api.projects import router as projects_router
 from app.api.system import version_router
 from app.api.users import router as users_router
 from app.api.workspaces import router as workspaces_router
@@ -12,7 +13,7 @@ api_router.include_router(version_router)
 api_router.include_router(auth_router)
 api_router.include_router(users_router)
 api_router.include_router(workspaces_router)
+api_router.include_router(projects_router)
 
-# 后续步骤接入：projects / regions / layers /
-# object-types / objects / indoor / search / navigation / favorites /
-# attachments / importexport / permissions / contributions / threads
+# 后续步骤接入：regions / layers / object-types / objects / indoor / search /
+# navigation / favorites / attachments / importexport / permissions / contributions / threads
