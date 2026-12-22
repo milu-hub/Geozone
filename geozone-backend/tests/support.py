@@ -105,6 +105,17 @@ class AccountFactory:
                     ).all()
                 ]
                 export_prefixes = [f"exports/{pid}/" for pid in pids]
+                conn.execute(
+                    text(
+                        f"DELETE FROM reviews WHERE reviewer_id IN ({uid_list}) OR "
+                        "contribution_id IN (SELECT id FROM contributions WHERE user_id IN "
+                        f"({uid_list}))"
+                    ),
+                    params,
+                )
+                conn.execute(
+                    text(f"DELETE FROM contributions WHERE user_id IN ({uid_list})"), params
+                )
                 self._delete_projects(conn, uid_list, params)
                 attachment_files = [
                     str(row[0])

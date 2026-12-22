@@ -38,6 +38,10 @@ uvicorn app.main:app --reload --port 8000
 
 要求本机 Python 3.14。
 
+## 公共贡献审核员
+
+环境变量 `REVIEWER_USERNAMES`（逗号分隔 username，默认空；compose 已注入 api）：仅这些账号可调用 `POST /api/v1/contributions/{id}/review` 并查看全部贡献；其他用户只能查看/提交/撤回自己的贡献。
+
 ## 测试与质量
 
 ```bash

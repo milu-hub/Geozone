@@ -571,7 +571,12 @@ class ObjectService:
 
     @staticmethod
     def _apply_update(
-        db: Session, user: User, obj: MapObject, payload: ObjectUpdateRequest
+        db: Session,
+        user: User,
+        obj: MapObject,
+        payload: ObjectUpdateRequest,
+        *,
+        commit: bool = True,
     ) -> ObjectOut:
         mutable_fields = set(payload.model_fields_set) & _EDIT_FIELDS
         if obj.version != payload.expected_version:
@@ -708,7 +713,10 @@ class ObjectService:
             if not changed:
                 # 提交无变化的显式写入（如室内派生几何重算），不递增版本不写审计
                 prof.sync_indoor_fields(db, obj, code)
-                db.commit()
+                if commit:
+                    db.commit()
+                else:
+                    db.flush()
                 return _object_out(db, obj)
 
             new_version = old_version + 1
@@ -736,7 +744,10 @@ class ObjectService:
                     summary={"changed": sorted(changed)},
                 ),
             )
-            db.commit()
+            if commit:
+                db.commit()
+            else:
+                db.flush()
         except IntegrityError as exc:
             db.rollback()
             raise ValidationFailed("对象更新失败：关联数据不存在或约束冲突") from exc

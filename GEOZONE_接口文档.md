@@ -792,20 +792,38 @@ resource_type：project/region/layer/object。**200：** ACL 列表（按 create
 
 ## 17. 公共贡献与审核
 
+贡献快照 `payload` 可携带对象字段（`name/description/geometry/local_geometry/floor_id/layer_id/region_id/parent_id/tags/style/custom_attributes/professional`）；`visibility/status/owner_id/version/id/project_id/object_type_id` 等平台管理字段即使出现也会被忽略，发布时强制 `visibility=public`、`status=published`。审核员由环境变量 `REVIEWER_USERNAMES`（逗号分隔 username）指定。
+
+`ContributionOut` 字段：`id / user_id / contribution_type / payload / target_object_id / status / reject_reason / submitted_at / reviewed_at / reviewed_by / created_at / updated_at / published_object_id`（`published_object_id` 仅审核通过响应返回，其余为 null）。
+
 ### 17.1 POST /api/v1/contributions — 提交贡献（认证）
 
-请求：`{ "contribution_type": "add|modify|fix", "payload": { <对象快照> }, "target_object_id"? }` → **201**（status=draft）。
+请求：`{ "contribution_type": "add|modify|fix", "payload": { <对象快照> }, "target_object_id"? }`
+- `add`：payload 必须含 `project_id`、`object_type_id`、`name` 与 `geometry`（或室内 `local_geometry`），且不得指定 `target_object_id`。
+- `modify|fix`：必须指定 `target_object_id`（目标对象须存在），payload 至少包含 1 个可更新字段。
+
+**201：** `ContributionOut`（status=draft）。
+**错误：** 快照校验失败 422 `VALIDATION_ERROR`；项目/对象类型/目标对象不存在 404 `NOT_FOUND`。
 
 ### 17.2 POST /api/v1/contributions/{id}/submit（本人）→ 200（draft→submitted）
 
+非本人 403 `FORBIDDEN`；非 draft 状态 409 `CONTRIBUTION_STATUS_INVALID`；响应 `ContributionOut`。
+
 ### 17.3 POST /api/v1/contributions/{id}/withdraw（本人，submitted→draft）→ 200
 
-### 17.4 GET /api/v1/contributions?status=（本人或 reviewer）
+清空 `submitted_at`；非本人 403；非 submitted 状态 409 `CONTRIBUTION_STATUS_INVALID`。
+
+### 17.4 GET /api/v1/contributions?status=&page=&page_size=
+
+**200：** `Page[ContributionOut]`。审核员可见全部贡献，其他用户仅见本人贡献；非法 `status` 422。
 
 ### 17.5 POST /api/v1/contributions/{id}/review（reviewer）
 
-请求：`{ "decision": "approve|reject", "comment"? }` → **200**。
-approve：写入公共地图（对象 status=published, visibility=public，生成 map_version 记录）。
+请求：`{ "decision": "approve|reject", "comment"?（≤255 字符） }` → **200** `ContributionOut`。
+- 仅审核员可调用（否则 403 `FORBIDDEN`）；仅 `submitted` 状态可审核（否则 409 `CONTRIBUTION_STATUS_INVALID`）。
+- approve：写入公共地图（add 在目标项目新建对象、owner=审核员；modify/fix 更新目标对象；均强制 `visibility=public`、`status=published`），生成项目级 `map_version`（source=publish，manifest 为最新 published 对象集），写 `reviews` 记录；响应带 `published_object_id`。
+- reject：记录 `reject_reason=comment`，对象不变。
+
 **错误：** `CONTRIBUTION_STATUS_INVALID`（409，非法状态迁移，状态机见详细设计 5.5）。
 
 ---

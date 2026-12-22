@@ -46,6 +46,9 @@ class Settings(BaseSettings):
     rate_limit_global_per_minute: int = 120
     rate_limit_write_per_minute: int = 30
 
+    # 公共贡献审核员（逗号分隔的 username；课设阶段由平台管理员账号兼任）
+    reviewer_usernames: str = ""
+
     @field_validator("jwt_secret")
     @classmethod
     def _jwt_secret_min_length(cls, v: str) -> str:
@@ -56,6 +59,10 @@ class Settings(BaseSettings):
     @property
     def cors_origins_list(self) -> list[str]:
         return [o.strip() for o in self.cors_origins.split(",") if o.strip()]
+
+    @property
+    def reviewer_usernames_set(self) -> set[str]:
+        return {name.strip() for name in self.reviewer_usernames.split(",") if name.strip()}
 
     @property
     def is_prod(self) -> bool:
