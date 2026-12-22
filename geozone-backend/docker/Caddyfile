@@ -1,0 +1,7 @@
+{$DOMAIN:localhost} {
+	reverse_proxy api:8000
+}
+
+{$FILES_DOMAIN:files.localhost} {
+	reverse_proxy storage:9000
+}

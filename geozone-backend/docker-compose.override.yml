@@ -1,0 +1,26 @@
+# 本地开发覆盖（详细设计 10.2）：api 挂载源码 + --reload；暴露 db/redis/storage 端口
+services:
+  api:
+    environment:
+      APP_ENV: dev
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload"]
+    volumes:
+      - ./app:/app/app
+    ports:
+      - "8000:8000"
+    deploy:
+      replicas: 1
+
+  db:
+    ports:
+      - "5432:5432"
+
+  redis:
+    # 宿主机端口可通过 .env 的 REDIS_HOST_PORT 覆盖（本机 6379 被占用时改即可）
+    ports:
+      - "${REDIS_HOST_PORT:-6379}:6379"
+
+  storage:
+    ports:
+      - "9000:9000"
+      - "9001:9001"

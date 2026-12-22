@@ -1,0 +1,671 @@
+# GEOZONE（精域）接口文档
+
+> **文档版本：** 1.0（2026-12-21）  
+> **上游文档：** 《GEOZONE_详细设计.md》（数据结构、流程、错误语义以此为准）  
+> **实现方式：** FastAPI 自动生成的 OpenAPI（`/docs`）为运行时快照；**本文档为契约真源**，二者不一致时以本文档为准并提 PR 修订。
+
+---
+
+## 1. 总则
+
+### 1.1 协议与风格
+
+- REST over HTTPS；JSON（UTF-8）；`GET/POST/PATCH/DELETE`（PATCH 为部分更新）。
+- 路径统一前缀 `/api/v1`；资源名复数、kebab-case。
+
+### 1.2 认证
+
+- `Authorization: Bearer <access_jwt>`（TTL 15 分钟）。
+- 无需认证的接口标注"公开"；其余均需认证。
+- Token 刷新/轮换/重放语义见详细设计 5.1。
+
+### 1.3 通用请求头
+
+| Header | 必要性 | 说明 |
+|---|---|---|
+| Authorization | 受限接口必填 | Bearer JWT |
+| Idempotency-Key | 可选（POST 写） | 幂等键，24h 内重复提交返回首次结果 |
+| If-None-Match | 可选 | 配合 ETag 缓存（对象/分块查询） |
+
+### 1.4 分页约定
+
+- 请求：`?page=1&page_size=20`（page_size 上限 100）。
+- 响应列表统一信封：
+
+```json
+{ "items": [], "page": 1, "page_size": 20, "total": 123 }
+```
+
+- 游标增量：分块下发类接口支持 `updated_since`（ISO8601）+ 响应 `next_since`。
+
+### 1.5 时间与坐标
+
+- 时间：ISO8601 UTC，如 `2026-12-21T12:00:00Z`。
+- 几何：GeoJSON Geometry 对象，**一律 WGS84**（GCJ-02 转换由客户端负责，见详细设计 4.4）。
+- 室内几何：GeoJSON 但坐标为楼层本地平面坐标（米，`[x, y]`），字段名统一为 `local_geometry`。
+
+### 1.6 错误响应格式
+
+```json
+{
+  "code": "OBJECT_VERSION_CONFLICT",
+  "message": "对象已被他人修改",
+  "request_id": "0192f3c1-…",
+  "details": { }
+}
+```
+
+HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存在 / 409 冲突 / 413 文件过大 / 415 类型不支持 / 422 业务校验失败 / 429 限流 / 503 依赖不可用。错误码总表见附录 A。
+
+### 1.7 限流
+
+- 登录 5 次/分钟/IP；全局 120 次/分钟/用户；写接口 30 次/分钟/用户。
+- 超限返回 `429 { "code": "RATE_LIMITED", "retry_after": 30 }`。
+
+---
+
+## 2. 认证模块
+
+### 2.1 POST /api/v1/auth/register — 注册（公开）
+
+| 请求字段 | 类型 | 必填 | 校验 |
+|---|---|---|---|
+| username | string | 是 | `^[a-zA-Z0-9_]{3,32}$` |
+| email | string | 是 | 邮箱格式 |
+| password | string | 是 | ≥8 位含字母数字 |
+| nickname | string | 是 | ≤64 |
+
+**201 响应：** 同 2.2 登录响应（注册即登录，创建个人 workspace）。
+**错误：** `USERNAME_TAKEN`、`EMAIL_TAKEN`、`PASSWORD_TOO_WEAK`。
+
+### 2.2 POST /api/v1/auth/login — 登录（公开）
+
+| 请求字段 | 类型 | 必填 |
+|---|---|---|
+| username_or_email | string | 是 |
+| password | string | 是 |
+
+**200 响应：**
+
+```json
+{
+  "access_token": "eyJhbGciOi…",
+  "token_type": "Bearer",
+  "expires_in": 900,
+  "refresh_token": "rt_9f2c…",
+  "user": { "id": "0192…", "username": "demo", "nickname": "演示", "avatar_url": null }
+}
+```
+
+**错误：** `INVALID_CREDENTIALS`（401，不区分用户不存在/密码错误）、`ACCOUNT_LOCKED`（423，连续失败锁定）、`RATE_LIMITED`。
+
+### 2.3 POST /api/v1/auth/refresh — 刷新（公开，轮换）
+
+请求：`{ "refresh_token": "rt_…" }`
+**200：** 同登录响应（新 token 对）。
+**错误：** `REFRESH_TOKEN_INVALID`（401）、`REFRESH_TOKEN_REUSED`（401，检测重放，该用户全部 refresh 已撤销，需重新登录）。
+
+### 2.4 POST /api/v1/auth/logout — 登出（认证）
+
+请求：`{ "refresh_token": "rt_…" }`
+**204。** 当前 access 的 jti 进入黑名单至过期。
+
+---
+
+## 3. 用户模块
+
+### 3.1 GET /api/v1/users/me — 当前用户信息
+
+**200：** `{ "id", "username", "email", "nickname", "avatar_url", "created_at" }`
+
+### 3.2 PATCH /api/v1/users/me
+
+请求（均可选）：`{ "nickname", "avatar_attachment_id" }` → **200**。
+
+### 3.3 DELETE /api/v1/users/me — 注销
+
+请求：`{ "password": "…", "confirm_text": "DELETE" }` → **204**（软删除，30 天后物理清除，见详细设计 7.4）。
+
+---
+
+## 4. 地图项目
+
+### 4.1 GET /api/v1/projects — 我可访问的项目列表
+
+查询：`?workspace_id=&q=&page=&page_size=&mine=true|false`（mine=仅我创建）。
+
+**200 items[]：**
+
+```json
+{
+  "id": "0192…", "workspace_id": "0191…", "name": "我的村庄",
+  "description": "", "status": "active", "role": "editor",
+  "object_count": 132, "created_by": "0192…", "created_at": "…", "updated_at": "…"
+}
+```
+
+### 4.2 POST /api/v1/projects — 创建项目（需 workspace 的 edit 权限）
+
+请求：`{ "workspace_id", "name", "description?", "template_id?" }` → **201**（模板复制见详细设计 4.3）。
+
+### 4.3 GET /api/v1/projects/{project_id}
+
+**200：** 4.1 单项 + `{ "stats": { "regions": 3, "objects": 132, "floors": 5 } }`。
+
+### 4.4 PATCH /api/v1/projects/{project_id}（manage）
+
+请求：`{ "name?", "description?", "status?" }`（status: active/archived）。
+
+### 4.5 DELETE /api/v1/projects/{project_id}（manage）→ 204（软删除）
+
+### 4.6 POST /api/v1/projects/{project_id}/versions — 发布版本（manage）
+
+请求：`{ "description": "v1 校园数据" }` → **201**：`{ "id", "version_no": 3, "created_at" }`（快照语义见详细设计 5.8）。
+
+### 4.7 GET /api/v1/projects/{project_id}/versions — 版本列表（view）
+
+### 4.8 POST /api/v1/projects/{project_id}/versions/{version_no}/restore — 回滚（manage）
+
+**响应 200：** `{ "restored_objects": 12, "conflicts": [] }`（冲突对象以乐观锁语义返回，由调用方确认）。
+
+### 4.9 GET /api/v1/workspaces — 我的空间列表（认证）
+
+**200 items[]：** `{ "id", "name", "type": "personal|team", "role": "owner|editor|viewer", "member_count", "created_at" }`（个人空间注册时自动创建）。
+
+### 4.10 POST /api/v1/workspaces — 创建团队空间（认证）
+
+请求：`{ "name" }` → **201**（创建者为 owner，写 workspace_members）。
+
+### 4.11 GET/POST /api/v1/workspaces/{workspace_id}/members — 成员管理
+
+- GET（本空间成员）：`[{ "user_id", "username", "nickname", "role", "created_at" }]`
+- POST（owner）：`{ "username_or_email", "role": "editor|viewer" }` → **201**；**错误：** `GRANTEE_NOT_FOUND`（用户不存在）、`PERMISSION_REDUNDANT`（已是成员）。
+
+### 4.12 PATCH/DELETE /api/v1/workspaces/{workspace_id}/members/{user_id}（owner）
+
+- PATCH：`{ "role": "editor|viewer" }`（owner 角色不可降级自己）
+- DELETE → **204**（移除成员；其已授权 ACL 同步失效，缓存按 6.2 规则清除）。
+
+---
+
+## 5. 区域
+
+### 5.1 GET /api/v1/projects/{project_id}/regions — 区域树（view）
+
+**200：** `[{ "id", "parent_id", "name", "geometry", "created_at", "updated_at" }]`（平铺，客户端组树）。
+
+### 5.2 POST /api/v1/projects/{project_id}/regions（edit）
+
+请求：`{ "name", "parent_id?", "geometry": <GeoJSON MultiPolygon> }` → **201**。
+
+### 5.3 PATCH /api/v1/regions/{region_id}（edit）
+
+请求：`{ "name?", "geometry?", "expected_version" }`。
+
+### 5.4 DELETE /api/v1/regions/{region_id}（edit，须无子区域且无对象）→ 204
+
+---
+
+## 6. 图层
+
+### 6.1 GET /api/v1/projects/{project_id}/layers（view）— 按 order_index 排序
+
+### 6.2 POST /api/v1/projects/{project_id}/layers（edit）
+
+请求：`{ "name", "default_visible"?, "style"? }` → **201**。
+
+### 6.3 PATCH /api/v1/layers/{layer_id}（edit）：`{ "name?", "default_visible"?, "style?", "expected_version" }`
+
+### 6.4 PUT /api/v1/layers/{layer_id}/order（edit）：`{ "order_index" }`（同项目内整体重排）
+
+### 6.5 DELETE /api/v1/layers/{layer_id}（edit，空图层）→ 204
+
+---
+
+## 7. 对象类型与属性定义
+
+### 7.1 GET /api/v1/projects/{project_id}/object-types（view）
+
+含平台模板（`project_id=null` 的系统类型单独端点 `GET /api/v1/object-types/platform`）。
+
+**item：**
+
+```json
+{
+  "id": "0193…", "code": "farm_plot", "name": "农田",
+  "geometry_kind": "polygon", "is_system": false,
+  "attributes": [
+    { "id": "0194…", "key": "crop", "label": "作物", "field_type": "text",
+      "required": false, "searchable": false, "schema_version": 1,
+      "options": null, "default_value": null }
+  ]
+}
+```
+
+### 7.2 POST /api/v1/projects/{project_id}/object-types（edit）
+
+请求：`{ "code", "name", "geometry_kind", "attributes": [ { "key", "label", "field_type", "required"?, "searchable"?, "options"? } ] }` → **201**。
+
+### 7.3 PATCH /api/v1/object-types/{type_id}（edit）
+
+- 基本信息可直接修改；**attributes 仅允许追加或修改 label/options**，修改 key/field_type/required 必须 `bump_schema_version: true`（旧数据按历史版本解释，详细设计 3.3.2）。
+
+### 7.4 DELETE /api/v1/object-types/{type_id}（manage，无对象引用）→ 204
+
+### 7.5 GET /api/v1/templates — 可用模板列表（认证）
+
+查询：`?workspace_id=`。**200：** 平台模板 + 我的/团队模板 `[{ "id", "name", "workspace_id", "source_project_id", "created_at" }]`（概要 4.4 模板与复用）。
+
+### 7.6 POST /api/v1/templates — 从项目保存模板（该项目的 edit 权限）
+
+请求：`{ "name", "workspace_id", "source_project_id" }` → **201**。服务端从事务内提取源项目的对象类型、字段定义、图层与样式快照为 payload（详细设计 map_templates）。
+
+### 7.7 DELETE /api/v1/templates/{template_id}（模板属主或 workspace owner）→ 204
+
+> 应用模板：创建项目时传 `template_id`（见 4.2），服务端将 payload 中的类型/字段/图层复制进新项目。
+
+---
+
+## 8. 地图对象（核心）
+
+### 8.1 GET /api/v1/projects/{project_id}/objects — 分块下发（view）
+
+| 查询参数 | 说明 |
+|---|---|
+| bbox | `minLng,minLat,maxLng,maxLat`（WGS84 度） |
+| floor_id | 指定楼层（室内分块） |
+| type / layer_id / region_id | 过滤 |
+| q | 名称子串（走 pg_trgm） |
+| updated_since | 增量游标（ISO8601） |
+| page / page_size | 分块内分页 |
+
+**200 响应头：** `ETag`（本过滤维度最大 version 聚合哈希）、`X-Total-Count`。
+**200 items[]（室外对象）：**
+
+```json
+{
+  "id": "0195…", "object_type_id": "0193…", "layer_id": null, "region_id": "0196…",
+  "name": "3 号温室", "description": "",
+  "geometry": { "type": "Polygon", "coordinates": [ … ] },
+  "floor_id": null,
+  "tags": ["温室"], "style": {}, "custom_attributes": { "crop": "番茄" },
+  "visibility": "private", "status": "draft",
+  "version": 4, "owner_id": "0192…",
+  "created_at": "…", "updated_at": "…"
+}
+```
+
+室内对象把 `geometry` 换为 `local_geometry`，并多 `floor_id`。响应尾附 `"next_since": "…"`。
+
+**professional 子对象：** 具有专业表的对象（road/building/space/door）在响应中附带 `professional` 字段，例如：
+
+```json
+"professional": { "road": { "road_class": "village", "surface": "earth",
+  "width_m": 3.5, "direction": "two_way", "verified_status": "unverified" } }
+```
+
+connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
+
+### 8.2 POST /api/v1/projects/{project_id}/objects（edit）
+
+请求：
+
+```json
+{
+  "object_type_id": "0193…", "name": "3 号温室",
+  "geometry": { … },          // 室外必填
+  "floor_id": null,             // 室内对象填楼层，并改用 local_geometry
+  "local_geometry": null,
+  "layer_id": null, "region_id": null, "parent_id": null,
+  "tags": [], "style": {}, "custom_attributes": {},
+  "visibility": "private",
+  "professional": { "road": { "road_class": "village", "width_m": 3.5 } },
+  "attributes_bypass": false
+}
+```
+
+服务端：几何校验（详细设计 4.4）、自定义字段按当前 schema_version 校验、室内对象自动派生 geom；`professional` 按 object_type 映射写入对应专业表（road/building/space/door），同事务落库。
+**201** = 8.1 单对象。**错误：** `GEOMETRY_INVALID`、`ATTRIBUTE_VALIDATION_FAILED`（details 指明字段）、`SRID_MISMATCH`。
+
+### 8.3 GET /api/v1/objects/{object_id}（view）→ 8.1 单对象 + `ETag`
+
+### 8.4 PATCH /api/v1/objects/{object_id}（edit）
+
+请求：可变字段任意子集（含 `professional` 子对象，用于修改道路/建筑/空间/门的专业属性）+ **`expected_version`（必填，版本号即 map_objects.version，专业表不单独维护版本）**。
+**200：** 更新后对象（version+1）。
+**409：** `OBJECT_VERSION_CONFLICT`，details 含最新对象。
+
+### 8.5 DELETE /api/v1/objects/{object_id}（edit）→ 204（软删除）
+
+> buildings/spaces/doors 的删除统一走本端点（级联软删专业行）；floor 的删除走 9.6。
+
+### 8.6 GET /api/v1/objects/{object_id}/history（view）— 版本历史
+
+**200：** `[{ "version": 3, "user_id", "action": "update", "summary": { "changed": ["name"] }, "created_at" }]`（来自 edit_logs）。
+
+### 8.7 POST /api/v1/objects/{object_id}/restore/{version}（edit）— 恢复到指定版本
+
+**响应 200：** 恢复后的对象（新版本号）。
+
+### 8.8 编辑锁（在线协作）
+
+- `POST /api/v1/objects/{object_id}/lock` → **201：** `{ "lock_token": "lk_…", "expires_in": 300 }`
+- `PUT /api/v1/objects/{object_id}/lock`（心跳续期，携带 `lock_token`）→ **200**
+- `DELETE /api/v1/objects/{object_id}/lock`（携带 `lock_token`）→ **204**
+- 他人持锁时 `POST` 返回 **409 `LOCK_HELD_BY_OTHER`**，details 含持锁人昵称与剩余秒数。
+- 写接口可携带 `X-Lock-Token`（详细设计 5.3）。
+
+### 8.9 离线同步
+
+`POST /api/v1/sync/batch`
+
+```json
+{ "operations": [
+    { "client_op_id": "c-001", "action": "create|update|delete",
+      "object_id": "0195…", "base_version": 4, "payload": { … } }
+] }
+```
+
+**200：**
+
+```json
+{ "results": [
+    { "client_op_id": "c-001", "status": "applied", "new_version": 5 },
+    { "client_op_id": "c-002", "status": "conflict",
+      "server_object": { …最新对象… } },
+    { "client_op_id": "c-003", "status": "duplicate" }
+] }
+```
+
+（幂等与冲突语义见详细设计 5.4。）
+
+> **在线批量管理复用本端点**：批量更新标签/图层、批量删除等"对象批量管理"（概要第三阶段）与离线同步共用同一操作语义（action + base_version），客户端无需区分在线/离线场景。
+
+---
+
+## 9. 建筑与楼层
+
+### 9.1 POST /api/v1/projects/{project_id}/buildings（edit）
+
+请求：`{ "name", "building_type"?, "geometry"?: <GeoJSON Polygon 或点>, "description"?, "visibility"?: "private|shared|public" }` → **201：** 建筑对象（含 `building_id` 与默认属性表；建筑入口为 building_entrance 类型的子对象，走 8.2）。
+
+### 9.2 GET /api/v1/buildings/{building_id}（view）
+
+**200：** 建筑 + `{ "floors": [ { "id", "name", "level_index", "anchor" } ] }`。
+
+### 9.3 POST /api/v1/buildings/{building_id}/floors（edit）
+
+请求：`{ "name": "B1", "level_index": -1, "plane_size"?: { "width_m": 80, "height_m": 60 } }` → **201**。
+**错误：** `LEVEL_INDEX_DUPLICATED`（同建筑同序号）。
+
+### 9.4 PATCH /api/v1/floors/{floor_id}（edit）
+
+请求：`{ "name?", "level_index?", "base_attachment_id?", "expected_version" }`（base_attachment_id 绑定参考底图，附件须先经第 14 章上传确认）。
+
+### 9.5 PUT /api/v1/floors/{floor_id}/anchor — 设置/更新锚定（edit）
+
+请求二选一：
+
+```json
+{ "control_points": [ { "local": {"x": 10, "y": 20}, "global": {"lat": 31.2, "lng": 121.4} }, …≥2 ] }
+```
+
+或直接给仿射参数 `{ "affine": { "a": 1.0, "b": 0, "c": 121.4, "d": 0, "e": 1.0, "f": 31.2 } }`。
+**202：** 锚定重算为后台任务（`task_id`，该层对象 geom 派生刷新，详细设计 4.4）。
+
+### 9.6 DELETE /api/v1/floors/{floor_id}（edit，空楼层）→ 204
+
+---
+
+## 10. 室内空间、门与连接器
+
+### 10.1 POST /api/v1/floors/{floor_id}/spaces（edit）
+
+请求：`{ "name", "space_type": "room|corridor|shop|public_area（建议值，可扩展）", "local_geometry": <GeoJSON, 楼层本地坐标> }` → **201**（服务端自动派生 WGS84 geom）。
+
+> **自定义室内区域**（设备区、消防分区等）走 **8.2 通用对象创建**：自定义 object_type（geometry_kind=polygon）+ `floor_id` + `local_geometry`，不经本端点；默认不参与导航。
+
+### 10.2 PATCH /api/v1/spaces/{space_id}（edit）：`{ "name?", "space_type?", "local_geometry?", "expected_version" }`
+
+### 10.3 POST /api/v1/floors/{floor_id}/doors（edit）
+
+请求：`{ "local_geometry": <Point>, "space_a_id"?, "space_b_id"?, "is_entrance"?, "opening_status"? }` → **201**。
+
+### 10.4 POST /api/v1/floors/{floor_id}/connections — 同层连接（edit）
+
+请求：`{ "space_a_id", "space_b_id", "connection_type"?: "walkable", "is_open"? }` → **201**。
+**错误：** `CONNECTION_CROSS_FLOOR`（校验两端同层——详细设计 3.3.3）。
+
+同层连接的读取与维护：
+
+- `GET /api/v1/floors/{floor_id}/connections`（view）→ 该层连接列表 `[{ "id", "space_a_id", "space_b_id", "connection_type", "is_open" }]`
+- `PATCH /api/v1/connections/{connection_id}`（edit）：`{ "is_open"? }` → **200**
+- `DELETE /api/v1/connections/{connection_id}`（edit）→ **204**
+
+### 10.5 POST /api/v1/buildings/{building_id}/connectors — 跨层连接器（edit）
+
+```json
+{
+  "connector_type": "elevator",
+  "floor_ids": [-1, 1, 2],
+  "positions": [ { "level_index": -1, "x": 12, "y": 8 }, { "level_index": 1, "x": 12, "y": 8 }, { "level_index": 2, "x": 12, "y": 8 } ],
+  "bidirectional": true, "is_open": true, "accessible": true
+}
+```
+
+**201：** connector 对象。**错误：** `CONNECTOR_FLOOR_MISSING`（positions 与 floor_ids 不一致）。
+
+### 10.6 PATCH /api/v1/connectors/{connector_id}（edit）
+
+可改：is_open / accessible / access_restriction / positions / floor_ids（带 `expected_version`）。
+
+---
+
+## 11. 搜索
+
+### 11.1 GET /api/v1/search（view，权限过滤在 SQL 层）
+
+| 参数 | 说明 |
+|---|---|
+| q | 关键词（名称/标签，pg_trgm） |
+| scope | mine / workspace / public（默认 mine+workspace） |
+| type | 对象类型 code |
+| bbox | 空间过滤 |
+| attrs | 自定义字段过滤 `key:op:value`（仅 text/enum/number/datetime，详见附录 B） |
+| page / page_size | |
+
+**200：**
+
+```json
+{ "items": [ { "id", "name", "object_type": "farm_plot",
+  "context": { "project": "我的村庄", "region": "东区", "building": null, "floor": null },
+  "geometry": { … }, "score": 0.87 } ], "page": 1, "page_size": 20, "total": 8 }
+```
+
+（自定义字段检索范围限定见详细设计/概要设计 9.9。）
+
+---
+
+## 12. 导航
+
+### 12.1 POST /api/v1/navigation/plan（view）
+
+```json
+{
+  "origin": { "kind": "object", "object_id": "0195…" },
+  "destination": { "kind": "coord", "lat": 31.2, "lng": 121.4 },
+  "travel_mode": "foot",
+  "accessible_only": false
+}
+```
+
+origin/destination 支持 `object`（含室内 Space/POI）或 `coord`（WGS84）或 `{ "floor_id", "x", "y" }`。
+
+**200：**
+
+```json
+{
+  "distance_m": 512.4,
+  "steps": [
+    { "kind": "outdoor", "geometry": { … } },
+    { "kind": "connector", "connector_type": "elevator", "from_level": 1, "to_level": 3 },
+    { "kind": "indoor", "floor_id": "0197…", "local_geometry": { … } }
+  ],
+  "warnings": [ "部分道路未经核实" ]
+}
+```
+
+**错误：** `ROUTE_NOT_FOUND`（404）、`ROUTE_NO_ACCESSIBLE_PATH`（accessible_only 无可达路径）。
+规划语义（图构建/成本/失效）见详细设计 4.5。
+
+### 12.2 用户手绘路线：GET/POST /api/v1/projects/{project_id}/routes；PATCH/DELETE /api/v1/routes/{route_id}
+
+请求：`{ "name", "travel_mode", "points": [{"lat","lng","floor_id"?}] }`；`is_navigable` 恒为 false 由服务端控制。
+
+### 12.3 GET /api/v1/navigation/history（认证，分页）— 我的导航记录
+
+**200 items[]：** `{ "id", "request": {…}, "result_summary": { "distance_m": 512 }, "created_at" }`。每次 12.1 规划成功自动落一条记录（详细设计 4.5）。
+
+### 12.4 DELETE /api/v1/navigation/history/{history_id}（本人）→ 204
+
+---
+
+## 13. 收藏
+
+- `GET /api/v1/favorites?target_type=`（分页，含目标摘要；target_type：object/route/region，对应概要"收藏地点、常用地址和收藏路线"）
+- `POST /api/v1/favorites`：`{ "target_type": "object|route|region", "target_id": "…" }` → **201** / 重复返回 200（幂等）
+- `DELETE /api/v1/favorites/{target_type}/{target_id}` → **204**
+
+---
+
+## 14. 附件（RustFS 直传直下）
+
+### 14.1 POST /api/v1/attachments/presign — 申请上传（认证）
+
+请求：`{ "kind": "image|file|floor_plan", "filename", "mime", "size_bytes" }`
+**201：** `{ "attachment_id": "0198…", "upload_url": "https://files…/…X-Amz-Signature=…", "expires_in": 900 }`
+**错误：** `MIME_NOT_ALLOWED`（415）、`FILE_TOO_LARGE`（413，>20MB）。
+
+### 14.2 POST /api/v1/attachments/{attachment_id}/confirm — 确认上传（认证）
+
+服务端 HEAD 对象存储校验存在与大小 → **200：** 附件元数据。**错误：** `UPLOAD_NOT_FOUND`。
+
+### 14.3 GET /api/v1/attachments/{attachment_id}/url — 获取下载 URL（view 权限）
+
+**200：** `{ "download_url": "…", "expires_in": 600 }`（属主或资源 ACL 允许才发放，详细设计 5.7）。
+
+---
+
+## 15. 数据导入导出（异步任务）
+
+### 15.1 POST /api/v1/projects/{project_id}/exports（edit）
+
+请求：`{ "format": "geojson", "include": ["objects", "floors", "connectors"], "region_id"? }` → **202：** `{ "task_id": "…" }`。
+
+> **离线包**：指定 `region_id` 按区域导出，产物含 GeoJSON 数据与附件清单，供客户端离线编辑与同步使用（概要 9.8）。
+
+### 15.2 POST /api/v1/projects/{project_id}/imports（edit）
+
+请求：`{ "format": "geojson", "attachment_id": "0198…" }` → **202**（BackgroundTasks，语义与降级见详细设计 4.6）。
+
+### 15.3 GET /api/v1/tasks/{task_id}（发起者）
+
+**200：** `{ "task_id", "kind", "status": "pending|running|done|failed", "progress": 40, "result": { "download_url": "…" }, "error": null }`
+**错误：** `TASK_NOT_FOUND`（404）。
+
+> 导出边界遵循概要设计 7：GeoJSON 基础格式 + 平台扩展结构（floors/connectors 单独 JSON 段）；GPX 仅点与线。
+
+---
+
+## 16. 分享与权限
+
+### 16.1 GET /api/v1/resources/{resource_type}/{resource_id}/permissions（manage）
+
+resource_type：project/region/layer/object。**200：** ACL 列表。
+
+### 16.2 POST /api/v1/resources/{resource_type}/{resource_id}/permissions（manage）
+
+请求：`{ "grantee_type": "user|workspace|public", "grantee_id"?, "level": "view|edit|manage" }` → **201**。
+**错误：** `PERMISSION_REDUNDANT`（409 重复授权）、`GRANTEE_NOT_FOUND`。
+
+### 16.3 DELETE /api/v1/permissions/{permission_id}（manage）→ 204
+
+---
+
+## 17. 公共贡献与审核
+
+### 17.1 POST /api/v1/contributions — 提交贡献（认证）
+
+请求：`{ "contribution_type": "add|modify|fix", "payload": { <对象快照> }, "target_object_id"? }` → **201**（status=draft）。
+
+### 17.2 POST /api/v1/contributions/{id}/submit（本人）→ 200（draft→submitted）
+
+### 17.3 POST /api/v1/contributions/{id}/withdraw（本人，submitted→draft）→ 200
+
+### 17.4 GET /api/v1/contributions?status=（本人或 reviewer）
+
+### 17.5 POST /api/v1/contributions/{id}/review（reviewer）
+
+请求：`{ "decision": "approve|reject", "comment"? }` → **200**。
+approve：写入公共地图（对象 status=published, visibility=public，生成 map_version 记录）。
+**错误：** `CONTRIBUTION_STATUS_INVALID`（409，非法状态迁移，状态机见详细设计 5.5）。
+
+---
+
+## 18. 系统接口
+
+| 端点 | 说明 |
+|---|---|
+| GET /healthz | 存活探针（无依赖检查），200 固定体 |
+| GET /readyz | 就绪探针：db/redis/storage 探活，失败 503（部署摘流依据） |
+| GET /api/v1/version | `{ "version": "1.0.0", "commit": "…", "env": "prod" }` |
+
+---
+
+## 附录 A. 错误码总表
+
+| 错误码 | HTTP | 场景 |
+|---|---|---|
+| INVALID_CREDENTIALS | 401 | 登录失败 |
+| ACCOUNT_LOCKED | 423 | 连续失败锁定 |
+| REFRESH_TOKEN_INVALID / REUSED | 401 | 刷新失败/重放 |
+| USERNAME_TAKEN / EMAIL_TAKEN | 409 | 注册冲突 |
+| PASSWORD_TOO_WEAK | 422 | 密码策略 |
+| OBJECT_VERSION_CONFLICT | 409 | 乐观锁冲突 |
+| LOCK_HELD_BY_OTHER | 409 | 编辑锁竞争 |
+| GEOMETRY_INVALID | 422 | 几何校验失败 |
+| SRID_MISMATCH | 422 | 坐标空间混用 |
+| ATTRIBUTE_VALIDATION_FAILED | 422 | 自定义字段校验 |
+| LEVEL_INDEX_DUPLICATED | 409 | 楼层序号重复 |
+| CONNECTION_CROSS_FLOOR | 422 | 同层连接跨层 |
+| CONNECTOR_FLOOR_MISSING | 422 | 连接器楼层不一致 |
+| ROUTE_NOT_FOUND / ROUTE_NO_ACCESSIBLE_PATH | 404/422 | 规划失败 |
+| MIME_NOT_ALLOWED / FILE_TOO_LARGE | 415/413 | 附件 |
+| UPLOAD_NOT_FOUND | 404 | 确认时对象不存在 |
+| TASK_NOT_FOUND | 404 | 任务 |
+| PERMISSION_REDUNDANT / GRANTEE_NOT_FOUND | 409/404 | ACL |
+| CONTRIBUTION_STATUS_INVALID | 409 | 状态机非法迁移 |
+| RATE_LIMITED | 429 | 限流 |
+| RESOURCE_UNAVAILABLE | 503 | Redis/对象存储不可用（锁、限流等明确报错） |
+
+## 附录 B. 枚举字典
+
+| 域 | 值 |
+|---|---|
+| visibility | private / shared / public |
+| object status | draft / pending_review / published / archived |
+| field_type | text/number/datetime/enum_single/enum_multi/bool/image/file/phone/relation/longtext |
+| geometry_kind | point / line / polygon / any |
+| space_type | room / corridor / shop / public_area（基础导航空间分类，建议值可扩展；自定义室内区域用自定义 object_type，见 8.2/10.1） |
+| connector_type | stairs / elevator / escalator / ramp |
+| direction | two_way / one_way_forward / one_way_backward |
+| contribution status | draft / submitted / rejected / published / withdrawn |
+| contribution_type | add / modify / fix |
+| permission level | view / edit / manage |
+| workspace role | owner / editor / viewer |
+| attrs 过滤算子 | eq / in / like / gt / lt / gte / lte / between |
+| opening_status | unknown / open / restricted / closed |
+
+---
+
+**覆盖性说明：** 18 组接口与详细设计 4.3 模块清单一一对应；道路/建筑/空间/门的专业属性经 8.x 的 `professional` 子对象读写，connectors 走 10.5/10.6 专门接口；对象历史与恢复的数据基础为详细设计的 object_versions 表。

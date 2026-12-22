@@ -1,0 +1,19 @@
+[tool.ruff]
+line-length = 110
+target-version = "py314"
+extend-exclude = ["migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+# FastAPI 惯例：Depends()/Query() 等以函数调用作为参数默认值（B008）
+ignore = ["B008"]
+
+[tool.mypy]
+python_version = "3.14"
+ignore_missing_imports = true
+warn_unused_ignores = false
+exclude = ["migrations"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
