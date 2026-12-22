@@ -2,7 +2,11 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'package:geozone_frontend/core/api_client.dart';
 import 'package:geozone_frontend/core/geo_utils.dart';
+import 'package:geozone_frontend/core/local_projection.dart';
 import 'package:geozone_frontend/core/token_store.dart';
+import 'package:geozone_frontend/models/indoor.dart';
+import 'package:geozone_frontend/models/json_utils.dart';
+import 'package:geozone_frontend/state/indoor_editor_state.dart';
 import 'package:geozone_frontend/state/app_state.dart';
 
 const bool _live = bool.fromEnvironment('LIVE_API');
@@ -102,6 +106,163 @@ void main() {
           anyOf('ROUTE_NOT_FOUND', 'ROUTE_NO_ACCESSIBLE_PATH'),
         );
       }
+
+
+      // ---- 室内二维地图编辑器（M1~M6）：建筑/楼层/锚定/空间/门/连接/连接器 ----
+      final indoor = IndoorEditorState(
+        api: api,
+        projectId: state.selectedProject!.id,
+        typeCodeOf: state.objectTypeCode,
+        anchorPollInterval: const Duration(milliseconds: 200),
+        anchorMaxAttempts: 100,
+      );
+      await indoor.loadBuildings();
+      expect(indoor.buildings, isEmpty);
+      final building = await indoor.createBuilding(
+        name: '联调教学楼',
+        buildingType: 'school',
+        address: '东区',
+        lat: 30.0,
+        lng: 120.0,
+      );
+      expect(building.id, isNotEmpty);
+      expect(indoor.building?.id, building.id);
+      final floor1 = await indoor.createFloor(
+        name: '1F',
+        levelIndex: 1,
+        planeWidthM: 30,
+        planeHeightM: 20,
+        heightM: 3.5,
+      );
+      final floor2 = await indoor.createFloor(
+        name: '2F',
+        levelIndex: 2,
+        planeWidthM: 30,
+        planeHeightM: 20,
+      );
+      expect(indoor.floors.length, 2);
+      await indoor.selectFloor(floor1.id);
+      expect(indoor.activeFloorId, floor1.id);
+
+      final spaceA = await indoor.createSpace(
+        name: '101 教室',
+        spaceType: 'room',
+        ring: const [
+          LocalPoint(2, 2),
+          LocalPoint(10, 2),
+          LocalPoint(10, 8),
+          LocalPoint(2, 8),
+        ],
+      );
+      final spaceB = await indoor.createSpace(
+        name: '102 教室',
+        spaceType: 'room',
+        ring: const [
+          LocalPoint(12, 2),
+          LocalPoint(20, 2),
+          LocalPoint(20, 8),
+          LocalPoint(12, 8),
+        ],
+      );
+      expect(indoor.spaces.length, 2);
+      expect(spaceAreaOf(spaceA), closeTo(48, 0.01));
+      final renamedSpace = await indoor.updateSpace(
+        spaceB,
+        name: '102 实验室',
+        spaceType: 'office',
+      );
+      expect(renamedSpace.version, 2);
+      expect(spaceTypeOf(renamedSpace), 'office');
+
+      final door = await indoor.createDoor(
+        name: '101 门',
+        point: const LocalPoint(11, 5),
+        spaceAId: spaceA.id,
+        spaceBId: spaceB.id,
+        isEntrance: true,
+        openingStatus: 'open',
+      );
+      expect(doorIsEntranceOf(door), isTrue);
+      final updatedDoor = await indoor.updateDoor(
+        door,
+        name: '101 入口',
+        point: const LocalPoint(11.2, 5.1),
+        spaceAId: spaceA.id,
+        spaceBId: renamedSpace.id,
+        isEntrance: true,
+        openingStatus: 'closed',
+      );
+      expect(updatedDoor.version, 2);
+      expect(doorOpeningStatusOf(updatedDoor), 'closed');
+
+      final connection = await indoor.createConnection(
+        spaceAId: spaceA.id,
+        spaceBId: renamedSpace.id,
+        connectionType: 'walkable',
+        isOpen: true,
+      );
+      expect(indoor.connections.length, 1);
+      final closedConnection = await indoor.updateConnection(
+        connection,
+        isOpen: false,
+      );
+      expect(closedConnection.isOpen, isFalse);
+
+      final anchorResult = await indoor.setFloorAnchor(
+        indoor.activeFloor!,
+        controlPoints: const [
+          {
+            'local': {'x': 0, 'y': 0},
+            'global': {'lat': 31.2, 'lng': 121.4},
+          },
+          {
+            'local': {'x': 100, 'y': 0},
+            'global': {'lat': 31.2, 'lng': 121.5},
+          },
+          {
+            'local': {'x': 0, 'y': 100},
+            'global': {'lat': 31.3, 'lng': 121.4},
+          },
+        ],
+      );
+      expect(asInt(anchorResult['updated']), greaterThanOrEqualTo(3));
+      expect(asDouble(indoor.activeFloor!.anchor['a']), closeTo(0.001, 1e-9));
+      expect(asDouble(indoor.activeFloor!.anchor['c']), closeTo(121.4, 1e-9));
+
+      final connector = await indoor.createConnector(
+        name: '联调电梯',
+        connectorType: 'elevator',
+        positions: const [
+          ConnectorPosition(levelIndex: 1, x: 5, y: 5),
+          ConnectorPosition(levelIndex: 2, x: 5, y: 5),
+        ],
+        accessible: true,
+      );
+      expect(connector.floorIds, [1, 2]);
+      expect(indoor.connectors.any((item) => item.id == connector.id), isTrue);
+      final updatedConnector = await indoor.updateConnector(
+        connector,
+        isOpen: false,
+        accessible: false,
+      );
+      expect(updatedConnector.version, 2);
+      expect(updatedConnector.isOpen, isFalse);
+
+      // 楼层删除守卫：被连接器引用时 422
+      await expectLater(
+        indoor.deleteFloor(floor2),
+        throwsA(
+          isA<ApiException>().having(
+            (error) => error.code,
+            'code',
+            'VALIDATION_ERROR',
+          ),
+        ),
+      );
+      await indoor.deleteConnector(updatedConnector);
+      await indoor.deleteFloor(floor2);
+      expect(indoor.floors.any((floor) => floor.id == floor2.id), isFalse);
+      indoor.dispose();
 
       await state.logout();
       expect(state.status, AppStatus.unauthenticated);

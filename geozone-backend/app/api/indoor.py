@@ -241,6 +241,17 @@ def delete_connection(
 # ---- 10.5 / 10.6 跨层连接器 ----
 
 
+@router.get(
+    "/api/v1/buildings/{building_id}/connectors", response_model=list[ConnectorOut]
+)
+def list_connectors(
+    building_id: uuid.UUID,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ConnectorOut]:
+    return ConnectorService.list_connectors(db, user, building_id)
+
+
 @router.post(
     "/api/v1/buildings/{building_id}/connectors",
     response_model=ConnectorOut,

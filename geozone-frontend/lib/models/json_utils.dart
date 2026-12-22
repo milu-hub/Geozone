@@ -61,6 +61,16 @@ double asDouble(Object? value, {double fallback = 0}) {
   return double.tryParse(value?.toString() ?? '') ?? fallback;
 }
 
+double? asDoubleOrNull(Object? value) {
+  if (value == null) {
+    return null;
+  }
+  if (value is num) {
+    return value.toDouble();
+  }
+  return double.tryParse(value.toString());
+}
+
 bool asBool(Object? value, {bool fallback = false}) {
   if (value is bool) {
     return value;

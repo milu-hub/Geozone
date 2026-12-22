@@ -91,6 +91,21 @@ class AppState extends ChangeNotifier {
     return objectTypeById(object.objectTypeId)?.name ?? '对象';
   }
 
+  /// 按对象类型 id 查 code（building/space/door/connector 等分类依据）。
+  String? objectTypeCode(String objectTypeId) {
+    for (final type in projectTypes) {
+      if (type.id == objectTypeId) {
+        return type.code;
+      }
+    }
+    for (final type in platformTypes) {
+      if (type.id == objectTypeId) {
+        return type.code;
+      }
+    }
+    return null;
+  }
+
   MapLayer? layerById(String? id) {
     if (id == null) {
       return null;

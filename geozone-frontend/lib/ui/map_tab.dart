@@ -7,6 +7,7 @@ import 'package:geozone_frontend/core/geo_utils.dart';
 import 'package:geozone_frontend/models/map_object.dart';
 import 'package:geozone_frontend/models/search.dart';
 import 'package:geozone_frontend/state/app_state.dart';
+import 'package:geozone_frontend/ui/indoor_workbench_page.dart';
 import 'package:geozone_frontend/ui/widgets/dialogs.dart';
 import 'package:geozone_frontend/ui/widgets/map_canvas.dart';
 import 'package:geozone_frontend/ui/widgets/status_widgets.dart';
@@ -208,6 +209,18 @@ class _MapTabState extends State<MapTab> {
       icon: const Icon(Icons.add_location_alt_outlined, size: 18),
       label: const Text('新建对象'),
     );
+    final indoorButton = OutlinedButton.icon(
+      key: const Key('open_indoor_button'),
+      onPressed: () {
+        Navigator.of(context).push(
+          MaterialPageRoute<void>(
+            builder: (_) => const IndoorWorkbenchPage(),
+          ),
+        );
+      },
+      icon: const Icon(Icons.apartment, size: 18),
+      label: const Text('室内地图'),
+    );
     return LayoutBuilder(
       builder: (context, constraints) {
         if (constraints.maxWidth < 560) {
@@ -215,9 +228,14 @@ class _MapTabState extends State<MapTab> {
             children: [
               searchField,
               const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.end,
-                children: [searchButton, const SizedBox(width: 8), createButton],
+              Align(
+                alignment: Alignment.centerRight,
+                child: Wrap(
+                  alignment: WrapAlignment.end,
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [searchButton, indoorButton, createButton],
+                ),
               ),
             ],
           );
@@ -227,6 +245,8 @@ class _MapTabState extends State<MapTab> {
             Expanded(child: searchField),
             const SizedBox(width: 8),
             searchButton,
+            const SizedBox(width: 8),
+            indoorButton,
             const SizedBox(width: 8),
             createButton,
           ],
@@ -613,6 +633,20 @@ class _MapTabState extends State<MapTab> {
               icon: const Icon(Icons.location_on_outlined, size: 18),
               label: const Text('设为终点'),
             ),
+            if (type?.code == 'building')
+              OutlinedButton.icon(
+                key: const Key('enter_indoor_button'),
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) =>
+                          IndoorWorkbenchPage(initialBuildingId: object.id),
+                    ),
+                  );
+                },
+                icon: const Icon(Icons.meeting_room_outlined, size: 18),
+                label: const Text('进入室内编辑'),
+              ),
           ],
         ),
       ],

@@ -13,6 +13,7 @@
 | 导航页 | 起终点对象选择、步行/车辆、仅无障碍、路线规划结果（距离/分段/告警）、导航历史查询与删除 | 12.1 / 12.3 / 12.4 |
 | 图层页 | 图层列表、默认可见开关（乐观锁 `expected_version`）、新建、删除（空图层校验） | 6.1 / 6.2 / 6.3 / 6.5 |
 | 我的页 | 用户资料、工作空间列表与切换、创建团队空间、退出登录 | 3.1 / 4.9 / 4.10 |
+| **室内二维地图编辑器**（M1~M6） | 地图页「室内地图」入口 / 建筑详情「进入室内编辑」→ 建筑列表与新建、楼层条（新建/编辑/删除、平面尺寸/层高）、自绘二维画布（本地米制坐标、网格/比例尺、平移缩放）、绘制空间、门（入口/开闭）、同层连接、跨层连接器（列表/新建/编辑/删除）、楼层锚定校准（控制点对/仿射 + 任务轮询）、选中空间单环顶点拖拽改边界、属性面板与错误提示 | 9.1~9.6、10.1~10.7、8.4 / 8.5、4.6 |
 
 **说明**
 
@@ -20,6 +21,19 @@
 - 地图画布为自绘（`CustomPaint` + `InteractiveViewer`），不接入第三方地图 SDK，不写入任何地图密钥；存储与接口坐标一律 WGS84。
 - 首次在没有对象类型的项目里新建对象时，对话框可内联快速创建基础对象类型（点/线/面），随后按几何类别生成示例几何；已有类型时按类型 `geometry_kind` 生成。
 - 移动端打包、室内二维地图编辑器、对象编辑/版本恢复、导入导出、权限与贡献审核等属于后续阶段，详见详细设计 10.5。
+
+## 室内二维地图编辑器（M1~M6 已完成）
+
+- 入口：地图页工具栏「室内地图」（打开建筑列表）或选中建筑对象后详情中的「进入室内编辑」。
+- 工作流：新建建筑（可选经纬度点）→ 楼层条管理（`level_index`、`plane_size`、层高；至少 2 层后才能建连接器）→ 画布工具：
+  - **选择**：点击命中门 > 连接器 > 空间；选中空间显示顶点手柄，拖动单环多边形顶点即可改边界（PATCH `local_geometry` + `expected_version`）；
+  - **绘制空间**：点击加点（≥3 点）→「完成空间」→ 名称/`space_type`（room/corridor/shop/public_area 等）→ `POST /floors/{id}/spaces`；
+  - **放置门**：点击落点 → 名称/入口/开启状态/两端空间 → `POST /floors/{id}/doors`；编辑走 `PATCH /objects/{id}`（`local_geometry` + `professional.door`）；
+  - **连接空间**：依次点击两个空间 → 连接类型/开放开关 → `POST /floors/{id}/connections`；右侧列表可切换 `is_open` / 删除；
+  - **锚定**：楼层条「锚定」→ 控制点对（≥2）或仿射 a~f → `PUT /floors/{id}/anchor` 返回任务 → 前端每 500ms 轮询 `/tasks/{id}` 至 `done/failed`（上限 60 次）→ 刷新楼层与对象并提示重算数量；
+  - **连接器**：右侧「新建连接器」→ 类型（电梯/楼梯/扶梯/坡道）、勾选 ≥2 层、逐层填写 x/y 落点（默认平面中心）、方向/开放/无障碍/核验状态/访问限制 → 列表查询 `GET /buildings/{id}/connectors`，编辑/删除走 `PATCH /connectors/{id}` / `DELETE /objects/{id}`。
+- 坐标：画布仅操作楼层本地米制坐标（x 向东、y 向北）；WGS84 由后端按 `floors.anchor` 派生，前端不改写。
+- P0 未包含：楼层参考底图（`base_attachment_id`）上传/显示/校准、自定义室内对象/区域绘制、MultiPolygon/带洞空间的顶点级编辑（P1）。
 
 ## 技术基线
 
@@ -34,12 +48,12 @@
 geozone-frontend/
 ├── lib/
 │   ├── main.dart / app.dart          # 入口、MaterialApp、AppScope、根路由（启动/登录/主壳）
-│   ├── core/                         # config、api_client、token_store、geo_utils、formatters、theme
-│   ├── models/                       # user/workspace/project/object_type/layer/region/map_object/search/navigation/favorite
-│   ├── state/app_state.dart          # 全局状态与接口编排
-│   └── ui/                           # login_page、home_shell、map_tab、favorites_tab、navigation_tab、layers_tab、profile_tab
-│       └── widgets/                  # map_canvas、dialogs、status_widgets
-├── test/                             # geo_utils、models、api_client、app_flow（Widget）、live_backend（可选联调）
+│   ├── core/                         # config、api_client、token_store、geo_utils、local_projection、formatters、theme
+│   ├── models/                       # user/workspace/project/object_type/layer/region/map_object/indoor/search/navigation/favorite
+│   ├── state/                        # app_state（全局）、indoor_editor_state（室内编辑器数据/API/锚定轮询）
+│   └── ui/                           # login_page、home_shell、map_tab、favorites_tab、navigation_tab、layers_tab、profile_tab、indoor_workbench_page
+│       └── widgets/                  # map_canvas、indoor_canvas、indoor_dialogs、dialogs、status_widgets
+├── test/                             # geo_utils、local_projection、models、api_client、indoor_editor_state、app_flow、app_flow_indoor、live_backend（可选联调）、fake_backend
 └── web/                              # Flutter Web 入口
 ```
 
@@ -75,13 +89,13 @@ flutter test
 flutter build web --release
 ```
 
-真实后端联调测试（默认跳过；需本地 API 在 `localhost:8000` 运行）：
+测试共 41 个通过 + 1 个默认跳过（`live_backend_test`）；真实后端联调测试（默认跳过；需本地 API 在 `localhost:8000` 运行）：
 
 ```bash
 flutter test test/live_backend_test.dart --dart-define=LIVE_API=true
 ```
 
-CI 在 `.github/workflows/ci.yml` 的 `frontend` job 中执行 `flutter pub get → analyze → test → build web`（Flutter 3.50.4）。
+CI 在 `.github/workflows/ci.yml` 的 `frontend` job 中执行 `flutter pub get → analyze → test → build web`（Flutter 3.50.4）；后端 CI 同时校验新增 `GET /buildings/{id}/connectors`。
 
 ## 常见问题
 

@@ -592,6 +592,26 @@ def test_connectors_flow(accounts):
         assert row is not None
         assert row.positions == base_positions
 
+    # 10.7 连接器列表：按建筑查询、未登录 401、他人无权 403、建筑不存在 404
+    listed = client.get(f"/api/v1/buildings/{bid}/connectors", headers=headers)
+    assert listed.status_code == 200, listed.text
+    listed_rows = listed.json()
+    assert [item["id"] for item in listed_rows] == [elevator["id"]]
+    assert listed_rows[0]["positions"] == base_positions
+    assert listed_rows[0]["accessible"] is True
+    assert listed_rows[0]["version"] == 1
+    assert client.get(f"/api/v1/buildings/{bid}/connectors").status_code == 401
+    outsider = accounts.register(prefix="inout")
+    denied = client.get(
+        f"/api/v1/buildings/{bid}/connectors",
+        headers=accounts.auth_headers(outsider),
+    )
+    assert denied.status_code == 403
+    missing_building = client.get(
+        f"/api/v1/buildings/{uuid.uuid4()}/connectors", headers=headers
+    )
+    assert missing_building.status_code == 404
+
     # positions 与 floor_ids 不一致 / 楼层不存在 / 少于 2 层
     mismatch = client.post(
         f"/api/v1/buildings/{bid}/connectors",

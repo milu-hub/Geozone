@@ -553,6 +553,22 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 可改：`name?` / `connector_type?` / `bidirectional?` / `is_open?` / `accessible?` / `access_restriction?` / `verified_status?` / `positions?` / `floor_ids?`，必带 `expected_version`（复用 map_objects.version）。
 `floor_ids`/`positions` 任一变化时按 10.5 规则重新校验并重算派生点几何。**200：** 更新后 connector（version+1）。**错误：** `OBJECT_VERSION_CONFLICT`（409）、`CONNECTOR_FLOOR_MISSING`（422）、`NOT_FOUND`（404）。
 
+### 10.7 GET /api/v1/buildings/{building_id}/connectors — 连接器列表（view）
+
+- 权限跟随建筑对象 view（项目成员、显式 ACL 或公开已发布建筑可读）。
+- 返回该建筑下未软删对象的连接器数组，按 `name`、`id` 升序；元素为 10.5 的 ConnectorOut 结构（含 `floor_ids`、`positions`、`from_pos`、`to_pos`、开关与核验字段、`version`）。
+
+**200：**
+
+```json
+[ { "id": "0195…", "building_id": "0194…", "name": "东侧电梯", "connector_type": "elevator",
+  "floor_ids": [-1, 1, 2], "positions": [ … ], "from_pos": { … }, "to_pos": { … },
+  "bidirectional": true, "is_open": true, "accessible": true,
+  "access_restriction": null, "verified_status": "unverified", "version": 1 } ]
+```
+
+**错误：** `NOT_FOUND`（404，建筑不存在）、`FORBIDDEN`（403，无权查看建筑）。
+
 ---
 
 ## 11. 搜索

@@ -840,6 +840,33 @@ class ConnectorService:
         return _connector_out(fresh_connector, fresh_obj)
 
     @staticmethod
+    def list_connectors(
+        db: Session, user: User, building_id: uuid.UUID
+    ) -> list[ConnectorOut]:
+        """列出建筑下未软删对象的跨层连接器（权限跟随建筑 view）。"""
+        building_obj, _, _ = _load_building_ctx(db, building_id)
+        PermissionService.require_object(
+            db, building_obj, user, PermissionLevel.VIEW.value
+        )
+        connectors = ConnectorRepository.list_for_building(db, building_id)
+        if not connectors:
+            return []
+        objects = db.scalars(
+            select(MapObject).where(
+                MapObject.id.in_([connector.object_id for connector in connectors]),
+                MapObject.deleted_at.is_(None),
+            )
+        ).all()
+        objects_by_id = {obj.id: obj for obj in objects}
+        result = [
+            _connector_out(connector, objects_by_id[connector.object_id])
+            for connector in connectors
+            if connector.object_id in objects_by_id
+        ]
+        result.sort(key=lambda item: (item.name, str(item.id)))
+        return result
+
+    @staticmethod
     def update_connector(
         db: Session, user: User, connector_id: uuid.UUID, payload: ConnectorUpdateRequest
     ) -> ConnectorOut:
