@@ -102,3 +102,31 @@ jobs:
       - name: Docker build (api image)
         working-directory: geozone-backend
         run: docker build -t geozone-api:ci .
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: "3.50.4"
+          channel: stable
+          cache: true
+
+      - name: Install dependencies
+        working-directory: geozone-frontend
+        run: flutter pub get
+
+      - name: Analyze
+        working-directory: geozone-frontend
+        run: flutter analyze
+
+      - name: Tests
+        working-directory: geozone-frontend
+        run: flutter test
+
+      - name: Build web
+        working-directory: geozone-frontend
+        run: flutter build web --release

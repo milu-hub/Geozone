@@ -890,7 +890,7 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 
 **技术基线：**
 - Flutter `3.50.4` / Dart `3.14.4`（`environment: sdk: ">=3.14.0 <4.0.0"`）。
-- 首版依赖仅 `http`（REST）与 `shared_preferences`（token 持久化）；不引入状态管理/路由框架（`ChangeNotifier` + `InheritedNotifier` + `Navigator`）与地图插件。
+- 首版业务依赖仅 `http`（REST）与 `shared_preferences`（token 持久化）；Flutter 3.50 模板另生成官方 `material_ui` 组件库依赖；不引入状态管理/路由框架（`ChangeNotifier` + `InheritedNotifier` + `Navigator`）与地图插件。
 - 运行方式：Web 预览/构建用 `flutter run -d chrome` / `flutter build web`；API 基地址由 `--dart-define=API_BASE_URL=...` 注入，默认 `http://localhost:8000`。本地开发复用后端 dev CORS；生产经 Caddy 同域或 CORS 白名单 + HTTPS。
 - 国内包镜像：`PUB_HOSTED_URL=https://pub.flutter-io.cn`；不在客户端写入任何密钥、账号或默认密码；演示数据由 `scripts/seed_demo.py` 创建。
 
@@ -948,6 +948,10 @@ geozone-frontend/
 
 ---
 
+**首版实现状态（2026-12-22）：** 已落地 `geozone-frontend/` 第一阶段（登录/注册、项目与空间、地图浏览/选中/详情/搜索/新建对象/收藏、收藏页、导航规划与历史、图层、我的）。实现约定：`material_ui` 为 Flutter 3.50 模板拆分的官方 Material 组件库；对象类型为空的项目在新建对象对话框中提供内联快速创建基础类型（点/线/面），已有类型时按 `geometry_kind` 生成示例几何；地图为自绘矢量画布（区域/室外对象/导航室外折线），室内对象与编辑能力在后续阶段接入。质量门禁：`flutter analyze`、`flutter test`（geo_utils/models/api_client/app_flow 共 30 个用例）、`flutter build web --release`；另有默认跳过的真实后端联调测试 `test/live_backend_test.dart`（`--dart-define=LIVE_API=true`）。CI 见 `.github/workflows/ci.yml` 的 `frontend` job。
+
+---
+
 ## 11. 与概要设计的差异登记
 
 | # | 差异 | 理由 |
@@ -977,4 +981,5 @@ geozone-frontend/
 | 22 | 平台预置类型种子与每日备份脚本（2026-12-22，补遗留项） | ① 启动 lifespan 与 `GET /object-types/platform` 幂等写入 5 个平台预置类型种子（building/building_entrance/space/door/connector，`project_id NULL, is_system=true`，事务级 advisory lock 串行化）；室内接口仍保留单类型懒创建；② 新增 `docker/daily_backup.sh`（cron 每日 02:00）：PG `pg_dump -Fc` + RustFS 经 api 容器 S3 客户端流式 tar.gz（`docker/backup_rustfs.py`，仅 stdout 输出归档字节）+ SHA256SUMS + manifest/LATEST；保留 daily 7 天、周日 weekly 副本 28 天（`cp -al` 硬链，失败回退复制），仅清理匹配时间戳命名的旧目录；失败非零退出且不更新 LATEST；③ 审核员未配置时启动 warning 提示（不阻塞启动） |
 
 | 23 | 新增 PC Web 用户端（Flutter Web 宽屏）与前端实现计划（2026-12-22） | 概要设计原目标客户端为 Android/iOS；用户确认增加 PC 用户端，采用 Flutter Web 桌面浏览器宽屏形态，与移动端共用 `geozone-frontend/` 工程和业务代码；首版自绘矢量地图画布（不引入商业地图 SDK/密钥），依赖仅 `http` + `shared_preferences`；页面范围、响应式布局（移动底部导航 / PC 左导航+中地图+右属性栏）、分阶段计划与测试要求见 10.5；不改变后端接口协议、数据库结构与坐标约定 |
+| 24 | 前端第一阶段落地（2026-12-22） | ① `geozone-frontend/` 按 10.5 实现第一阶段页面，并补充：项目无对象类型时新建对象对话框内联快速创建类型（`POST /projects/{id}/object-types`，点/线/面），新建对象几何按 `geometry_kind` 自动生成；② 对象详情提供「设为起点/终点」并跳转导航页，室外导航段绘制到地图页；③ 搜索面板提供「含公开」开关（`scope=mine,workspace,public`）；④ 登录态仅持久化 access/refresh token（`SharedPreferences`），不保存密码；⑤ 模板生成的 `material_ui` 为 Flutter 3.50 官方拆分组件库，未引入第三方状态管理/路由/地图 SDK；⑥ CI 新增 `frontend` job（Flutter 3.50.4：pub get、analyze、test、build web） |
 **冲突时以概要设计为准的原则不变；以上差异均为"细化不违背"。**
