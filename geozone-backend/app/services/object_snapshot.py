@@ -11,27 +11,15 @@
 
 from __future__ import annotations
 
-import json
 import uuid
-from typing import cast
 
-from geoalchemy2.elements import WKBElement, WKTElement
-from geoalchemy2.shape import to_shape
-from shapely.geometry import mapping, shape
+from geoalchemy2.elements import WKTElement
+from shapely.geometry import shape
 
 from app.models.map import MapObject
+from app.spatial.geometry import geom_to_geojson
 
 _REQUIRED_KEYS = ("name", "object_type_id", "geom")
-
-
-def _geom_to_geojson(value: object | None) -> dict | None:
-    if value is None:
-        return None
-    geom = to_shape(cast("WKBElement | WKTElement", value))
-    if geom.is_empty:
-        return None
-    # mapping() 含 tuple 坐标，经 JSON 往返归一为 list，保证 JSONB 存储稳定
-    return json.loads(json.dumps(mapping(geom)))
 
 
 def build_snapshot(obj: MapObject) -> dict:
@@ -49,8 +37,8 @@ def build_snapshot(obj: MapObject) -> dict:
         "custom_attributes": dict(obj.custom_attributes or {}),
         "visibility": obj.visibility,
         "status": obj.status,
-        "geom": _geom_to_geojson(obj.geom),
-        "local_geom": _geom_to_geojson(obj.local_geom),
+        "geom": geom_to_geojson(obj.geom),
+        "local_geom": geom_to_geojson(obj.local_geom),
     }
 
 

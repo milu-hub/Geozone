@@ -202,17 +202,21 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 ### 5.1 GET /api/v1/projects/{project_id}/regions — 区域树（view）
 
-**200：** `[{ "id", "parent_id", "name", "geometry", "created_at", "updated_at" }]`（平铺，客户端组树）。
+**200：** `[{ "id", "project_id", "parent_id", "name", "geometry", "version", "created_at", "updated_at" }]`（平铺数组，客户端组树；geometry 为 GeoJSON MultiPolygon；`version` 用于 PATCH 的 expected_version）。
 
 ### 5.2 POST /api/v1/projects/{project_id}/regions（edit）
 
-请求：`{ "name", "parent_id?", "geometry": <GeoJSON MultiPolygon> }` → **201**。
+请求：`{ "name", "parent_id?", "geometry": <GeoJSON Polygon 或 MultiPolygon> }` → **201**：区域对象（Polygon 自动归一为 MultiPolygon）。
+**错误：** `GEOMETRY_INVALID`（422，details 含 reason 与可定位时的首个问题坐标 coordinate）、`SRID_MISMATCH`（422，坐标超出 WGS84 范围/经纬度颠倒）、`NOT_FOUND`（404，父区域不存在）。
 
 ### 5.3 PATCH /api/v1/regions/{region_id}（edit）
 
-请求：`{ "name?", "geometry?", "expected_version" }`。
+请求：`{ "name?", "geometry?", "expected_version" }` → **200**：更新后区域对象（version+1）。
+**错误：** `OBJECT_VERSION_CONFLICT`（409，details.latest_version）、`GEOMETRY_INVALID`、`SRID_MISMATCH`。
 
 ### 5.4 DELETE /api/v1/regions/{region_id}（edit，须无子区域且无对象）→ 204
+
+**错误：** `VALIDATION_ERROR`（422，存在子区域或对象引用）。
 
 ---
 
@@ -220,15 +224,24 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 ### 6.1 GET /api/v1/projects/{project_id}/layers（view）— 按 order_index 排序
 
+**200：** `[{ "id", "project_id", "name", "order_index", "default_visible", "style", "version", "created_at", "updated_at" }]`（有序数组；`version` 用于 PATCH 的 expected_version）。
+
 ### 6.2 POST /api/v1/projects/{project_id}/layers（edit）
 
-请求：`{ "name", "default_visible"?, "style"? }` → **201**。
+请求：`{ "name", "default_visible"?, "style"? }` → **201**：图层对象（追加到末尾，order_index 自动递增）。
 
-### 6.3 PATCH /api/v1/layers/{layer_id}（edit）：`{ "name?", "default_visible"?, "style?", "expected_version" }`
+### 6.3 PATCH /api/v1/layers/{layer_id}（edit）
+
+请求：`{ "name?", "default_visible"?, "style?", "expected_version" }` → **200**：更新后图层对象（version+1）。
+**错误：** `OBJECT_VERSION_CONFLICT`（409，details.latest_version）。
 
 ### 6.4 PUT /api/v1/layers/{layer_id}/order（edit）：`{ "order_index" }`（同项目内整体重排）
 
+**200：** 重排后的完整有序图层数组（项目内 0..n-1 连续编号；不改变 version）。**错误：** `VALIDATION_ERROR`（422，order_index 越界）。
+
 ### 6.5 DELETE /api/v1/layers/{layer_id}（edit，空图层）→ 204
+
+**错误：** `VALIDATION_ERROR`（422，图层下存在对象）。
 
 ---
 
