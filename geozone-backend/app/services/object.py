@@ -410,12 +410,15 @@ class ObjectService:
         payload: ObjectCreateRequest,
         *,
         preset_id: uuid.UUID | None = None,
+        commit: bool = True,
     ) -> ObjectOut:
         project = ProjectRepository.get(db, project_id)
         if project is None:
             raise NotFound("项目不存在")
         PermissionService.require_project(db, project, user, PermissionLevel.EDIT.value)
-        return ObjectService._create_impl(db, user, project_id, payload, preset_id=preset_id)
+        return ObjectService._create_impl(
+            db, user, project_id, payload, preset_id=preset_id, commit=commit
+        )
 
     @staticmethod
     def _create_impl(
@@ -425,6 +428,7 @@ class ObjectService:
         payload: ObjectCreateRequest,
         *,
         preset_id: uuid.UUID | None = None,
+        commit: bool = True,
     ) -> ObjectOut:
         object_type = ObjectTypeRepository.get(db, payload.object_type_id)
         if object_type is None:
@@ -512,7 +516,10 @@ class ObjectService:
                     summary={"created": True},
                 ),
             )
-            db.commit()
+            if commit:
+                db.commit()
+            else:
+                db.flush()
         except IntegrityError as exc:
             db.rollback()
             raise ValidationFailed("对象创建失败：关联数据不存在或约束冲突") from exc

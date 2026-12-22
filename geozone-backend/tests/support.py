@@ -138,7 +138,11 @@ class AccountFactory:
                     redis.delete(key)
             for key in list(redis.scan_iter("gz:dev:auth:pub:jti:*")):
                 redis.delete(key)
-            for pattern in ("gz:dev:lock:pub:obj:*", "gz:dev:opid:pub:*"):
+            for pattern in (
+                "gz:dev:lock:pub:obj:*",
+                "gz:dev:opid:pub:*",
+                "gz:dev:task:pub:*",
+            ):
                 for key in list(redis.scan_iter(pattern)):
                     redis.delete(key)
         except Exception:  # noqa: BLE001 - 清理失败不影响测试结论

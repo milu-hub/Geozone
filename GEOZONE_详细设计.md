@@ -394,7 +394,8 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | building_id | uuid | FK→buildings NOT NULL | |
 | connector_type | varchar(16) | NOT NULL | stairs/elevator/escalator/ramp |
 | floor_ids | integer[] | NOT NULL | 可达楼层 level_index 集合（电梯多楼层） |
-| from_pos / to_pos | jsonb | NOT NULL | 各层落点（楼层本地坐标 `{x,y,level_index}`） |
+| positions | jsonb | NULL | 每层落点数组 `[{level_index,x,y}]`（接口 10.5；支持电梯等连接器的逐层落点，落地时新增） |
+| from_pos / to_pos | jsonb | NOT NULL | 首/末落点镜像（= positions 首项/末项，保留 NOT NULL 兼容与导航图端点投影） |
 | bidirectional | boolean | NOT NULL DEFAULT true | |
 | is_open | boolean | NOT NULL DEFAULT true | |
 | accessible | boolean | NOT NULL DEFAULT false | 无障碍 |
@@ -892,5 +893,6 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 | 10 | favorites 改多态 target_type/target_id（覆盖核对补） | 概要收藏含地点、常用地址与收藏路线；routes/regions 为独立表，单 object_id 无法表达 |
 | 11 | 对象存储实现 MinIO → RustFS（2026-12-22） | MinIO 官方 Docker 镜像全渠道不可得（Docker Hub/quay/镜像源）；改选 S3 兼容的 RustFS，S3 API + 预签名协议与 `S3_*` 配置不变，应用代码仅保留 minio-py SDK 作 S3 客户端；仅 compose storage 镜像与容器环境变量调整 |
 | 12 | 接口实现细化（2026-12-22，8.x 落地时） | ① `object_versions.data` 增 `"professional"` 子键承载 roads/buildings/spaces/doors 快照，项目/对象回滚同步恢复专业行；② 离线同步 create 的 `payload.project_id` 必填、可选 `object_id` 供客户端预生成 ID，失败操作返回 `status=failed` + `error` 并释放幂等键；③ 对象类型软删后同 code 重建复用原记录（清空旧字段）；④ 平台预置对象类型暂无种子数据（`/object-types/platform` 返回库中已有行）；⑤ PATCH 室内对象自动重算派生 geom 并同步 space 面积/door·space 楼层 |
+| 13 | connectors 新增 `positions` 列 + 室内平台类型懒创建（2026-12-22，9.x/10.x 落地时） | ① 接口 10.5 用 `positions: [{level_index,x,y}]` 表达电梯等连接器的逐层落点，原 from_pos/to_pos 两列无法承载 3 层以上；新增迁移 `8f2c4a91d6b3`（`ALTER TABLE connectors ADD COLUMN positions jsonb`），from_pos/to_pos 保留为首/末落点镜像语义不变；② 平台预置类型 `building / building_entrance / space / door / connector` 由室内接口首次调用时按需幂等创建（`project_id NULL, is_system=true`，事务级 advisory lock 串行化）；③ 软删楼层时将 `level_index` 移入墓碑区间（≤ -1000），使原序号可被重建楼层复用（唯一约束 `uq_floors_building_level` 为全表约束） |
 
 **冲突时以概要设计为准的原则不变；以上差异均为"细化不违背"。**

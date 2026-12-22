@@ -441,20 +441,31 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ### 9.1 POST /api/v1/projects/{project_id}/buildings（edit）
 
-请求：`{ "name", "building_type"?, "geometry"?: <GeoJSON Polygon 或点>, "description"?, "visibility"?: "private|shared|public" }` → **201：** 建筑对象（含 `building_id` 与默认属性表；建筑入口为 building_entrance 类型的子对象，走 8.2）。
+请求：`{ "name", "building_type"?, "address"?, "geometry"?: <GeoJSON Polygon/MultiPolygon 或 Point，WGS84>, "description"?, "visibility"?: "private|shared|public" }` → **201：** 建筑对象（`BuildingOut` = 8.1 单对象字段 + `building_id`（= 对象 id）+ `floors: []`；`professional.building` 含 building_type/address）。`geometry` 省略时存空几何占位（响应 `geometry: null`，bbox 不命中），可后续经 8.4 补绘。平台预置类型 `building`/`building_entrance` 自动确保存在（建筑入口为 building_entrance 类型的子对象，走 8.2）。
+**错误：** `GEOMETRY_INVALID`、`SRID_MISMATCH`（422）。
 
 ### 9.2 GET /api/v1/buildings/{building_id}（view）
 
-**200：** 建筑 + `{ "floors": [ { "id", "name", "level_index", "anchor" } ] }`。
+**200：** `BuildingOut`（同 9.1）+ `floors[]`（按 `level_index` 升序）：
+
+```json
+{ "id", "building_id", "name", "level_index", "plane_size": { "width_m", "height_m" } | null,
+  "height_m": 4.2 | null, "anchor": { "a", "b", "c", "d", "e", "f" },
+  "base_attachment_id": null, "version": 1, "created_at", "updated_at" }
+```
+
+权限：项目 view；不可见 403。
 
 ### 9.3 POST /api/v1/buildings/{building_id}/floors（edit）
 
-请求：`{ "name": "B1", "level_index": -1, "plane_size"?: { "width_m": 80, "height_m": 60 } }` → **201**。
-**错误：** `LEVEL_INDEX_DUPLICATED`（同建筑同序号）。
+请求：`{ "name": "B1", "level_index": -1, "plane_size"?: { "width_m": 80, "height_m": 60 }, "height_m"?, "anchor"?: <控制点对或仿射> }` → **201：** 楼层（结构同 9.2 floors[]）。`level_index` 范围 -100..1000；`anchor` 省略时默认恒等仿射 `{a:1,b:0,c:0,d:0,e:1,f:0}`（未锚定前对象派生几何不具备真实地理坐标）。
+**错误：** `LEVEL_INDEX_DUPLICATED`（409，同建筑同序号）、`VALIDATION_ERROR`（422，锚定参数非法）。
 
 ### 9.4 PATCH /api/v1/floors/{floor_id}（edit）
 
-请求：`{ "name?", "level_index?", "base_attachment_id?", "expected_version" }`（base_attachment_id 绑定参考底图，附件须先经第 14 章上传确认）。
+请求：`{ "name?", "level_index?", "plane_size?", "height_m?", "base_attachment_id?", "expected_version" }`（base_attachment_id 绑定参考底图，附件须先经第 14 章上传确认，不存在 404）。
+**200：** 更新后楼层（version+1）。`level_index` 变更同步改写引用该层的连接器 `floor_ids` / `positions`。
+**错误：** `OBJECT_VERSION_CONFLICT`（409，details.latest_version）、`LEVEL_INDEX_DUPLICATED`（409）、`NOT_FOUND`（404）。
 
 ### 9.5 PUT /api/v1/floors/{floor_id}/anchor — 设置/更新锚定（edit）
 
@@ -464,10 +475,15 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 { "control_points": [ { "local": {"x": 10, "y": 20}, "global": {"lat": 31.2, "lng": 121.4} }, …≥2 ] }
 ```
 
-或直接给仿射参数 `{ "affine": { "a": 1.0, "b": 0, "c": 121.4, "d": 0, "e": 1.0, "f": 31.2 } }`。
-**202：** 锚定重算为后台任务（`task_id`，该层对象 geom 派生刷新，详细设计 4.4）。
+或直接给仿射参数 `{ "affine": { "a": 1.0, "b": 0, "c": 121.4, "d": 0, "e": 1.0, "f": 31.2 } }`（映射 `lng = a*x + b*y + c`，`lat = d*x + e*y + f`）。
+服务端拟合后固化仿射参数写入 `floors.anchor` 并使 `floors.version` +1；随后异步重算该层全部对象的派生 WGS84 geom（不改对象 version）。
+**202：** `{ "task_id": "…" }`；任务状态存 Redis `gz:{env}:task:pub:{task_id}`（TTL 24h）：`{ "status": "queued|done|failed", "result": { "updated": n } }`（详细设计 4.4 / 4.6）。
+**错误：** `VALIDATION_ERROR`（422，两者同时给/都未给、控制点不足 2 个、共线或参数非法）。
 
 ### 9.6 DELETE /api/v1/floors/{floor_id}（edit，空楼层）→ 204
+
+空楼层 = 无未删除对象、无同层连接、无未删除跨层连接器引用该层；否则 **422 `VALIDATION_ERROR`**（details: `objects` / `connections` / `connectors`）。
+逻辑删除；已删楼层的 `level_index` 移入墓碑区间（≤ -1000），原序号可被重建楼层再次使用。
 
 ---
 
@@ -475,43 +491,60 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ### 10.1 POST /api/v1/floors/{floor_id}/spaces（edit）
 
-请求：`{ "name", "space_type": "room|corridor|shop|public_area（建议值，可扩展）", "local_geometry": <GeoJSON, 楼层本地坐标> }` → **201**（服务端自动派生 WGS84 geom）。
+请求：`{ "name", "space_type": "room|corridor|shop|public_area（建议值，可扩展）", "local_geometry": <GeoJSON Polygon/MultiPolygon, 楼层本地坐标> }` → **201：** 8.1 单对象（室内对象 `geometry=null`、`local_geometry` 为本地坐标；`professional.space = { floor_id, space_type, area_m2 }`，面积由本地多边形自动计算，服务端派生 WGS84 geom）。
+**错误：** `GEOMETRY_INVALID`、`VALIDATION_ERROR`（422）、`NOT_FOUND`（404 楼层不存在）。
 
 > **自定义室内区域**（设备区、消防分区等）走 **8.2 通用对象创建**：自定义 object_type（geometry_kind=polygon）+ `floor_id` + `local_geometry`，不经本端点；默认不参与导航。
 
 ### 10.2 PATCH /api/v1/spaces/{space_id}（edit）：`{ "name?", "space_type?", "local_geometry?", "expected_version" }`
 
+**200：** 更新后对象（8.1 格式，version+1）。可携带 `X-Lock-Token`（8.8）。**错误：** `OBJECT_VERSION_CONFLICT`（409）、`GEOMETRY_INVALID`（422）、`NOT_FOUND`（404 空间不存在）。
+
 ### 10.3 POST /api/v1/floors/{floor_id}/doors（edit）
 
-请求：`{ "local_geometry": <Point>, "space_a_id"?, "space_b_id"?, "is_entrance"?, "opening_status"? }` → **201**。
+请求：`{ "name"?, "local_geometry": <Point, 楼层本地坐标>, "space_a_id"?, "space_b_id"?, "is_entrance"?, "opening_status"? }` → **201：** 8.1 单对象（`professional.door = { floor_id, space_a_id, space_b_id, is_entrance, opening_status }`）。`name` 省略时 is_entrance=true 取“入口”，否则取“门”。`space_a_id/space_b_id` 必须属于该楼层（可为空表示通向室外/电梯厅），跨层或同一空间 → 422 `VALIDATION_ERROR`。
 
 ### 10.4 POST /api/v1/floors/{floor_id}/connections — 同层连接（edit）
 
-请求：`{ "space_a_id", "space_b_id", "connection_type"?: "walkable", "is_open"? }` → **201**。
-**错误：** `CONNECTION_CROSS_FLOOR`（校验两端同层——详细设计 3.3.3）。
+请求：`{ "space_a_id", "space_b_id", "connection_type"?: "walkable|passage", "is_open"? }` → **201：** `{ "id", "floor_id", "space_a_id", "space_b_id", "connection_type", "is_open" }`。
+**错误：** `CONNECTION_CROSS_FLOOR`（422，两端须同层——详细设计 3.3.3）、`VALIDATION_ERROR`（422，两端为同一空间或该连接已存在）、`NOT_FOUND`（404，空间不存在）。
 
 同层连接的读取与维护：
 
-- `GET /api/v1/floors/{floor_id}/connections`（view）→ 该层连接列表 `[{ "id", "space_a_id", "space_b_id", "connection_type", "is_open" }]`
-- `PATCH /api/v1/connections/{connection_id}`（edit）：`{ "is_open"? }` → **200**
+- `GET /api/v1/floors/{floor_id}/connections`（view）→ 该层连接列表 `[{ "id", "floor_id", "space_a_id", "space_b_id", "connection_type", "is_open" }]`
+- `PATCH /api/v1/connections/{connection_id}`（edit）：`{ "is_open" }` → **200**（无版本字段）
 - `DELETE /api/v1/connections/{connection_id}`（edit）→ **204**
 
 ### 10.5 POST /api/v1/buildings/{building_id}/connectors — 跨层连接器（edit）
 
 ```json
 {
+  "name": "东侧电梯",
   "connector_type": "elevator",
   "floor_ids": [-1, 1, 2],
   "positions": [ { "level_index": -1, "x": 12, "y": 8 }, { "level_index": 1, "x": 12, "y": 8 }, { "level_index": 2, "x": 12, "y": 8 } ],
-  "bidirectional": true, "is_open": true, "accessible": true
+  "bidirectional": true, "is_open": true, "accessible": true,
+  "access_restriction": null, "verified_status": "unverified"
 }
 ```
 
-**201：** connector 对象。**错误：** `CONNECTOR_FLOOR_MISSING`（positions 与 floor_ids 不一致）。
+**201：** connector 对象：
+
+```json
+{ "id": "0195…", "building_id": "0194…", "name": "电梯", "connector_type": "elevator",
+  "floor_ids": [-1, 1, 2], "positions": [ … ],
+  "from_pos": { "level_index": -1, "x": 12, "y": 8 }, "to_pos": { "level_index": 2, "x": 12, "y": 8 },
+  "bidirectional": true, "is_open": true, "accessible": true, "access_restriction": null,
+  "verified_status": "unverified", "version": 1 }
+```
+
+`id` 即 map_objects.id（`name` 省略时按类型取名：楼梯/电梯/扶梯/坡道）；连接器对象几何 = 首个落点经其楼层锚定派生的 WGS84 点；`positions` 完整落点存 connectors.positions，`from_pos`/`to_pos` 为首/末落点镜像。
+**错误：** `CONNECTOR_FLOOR_MISSING`（422，positions 与 floor_ids 集合不一致、或楼层不存在，details: position_levels / missing_levels）、`VALIDATION_ERROR`（422，少于 2 层或 floor_ids 重复）。
 
 ### 10.6 PATCH /api/v1/connectors/{connector_id}（edit）
 
-可改：is_open / accessible / access_restriction / positions / floor_ids（带 `expected_version`）。
+可改：`name?` / `connector_type?` / `bidirectional?` / `is_open?` / `accessible?` / `access_restriction?` / `verified_status?` / `positions?` / `floor_ids?`，必带 `expected_version`（复用 map_objects.version）。
+`floor_ids`/`positions` 任一变化时按 10.5 规则重新校验并重算派生点几何。**200：** 更新后 connector（version+1）。**错误：** `OBJECT_VERSION_CONFLICT`（409）、`CONNECTOR_FLOOR_MISSING`（422）、`NOT_FOUND`（404）。
 
 ---
 

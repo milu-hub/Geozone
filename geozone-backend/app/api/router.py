@@ -3,6 +3,7 @@ from __future__ import annotations
 from fastapi import APIRouter
 
 from app.api.auth import router as auth_router
+from app.api.indoor import router as indoor_router
 from app.api.layers import router as layers_router
 from app.api.object_locks import router as object_locks_router
 from app.api.object_types import router as object_types_router
@@ -28,6 +29,7 @@ api_router.include_router(templates_router)
 api_router.include_router(objects_router)
 api_router.include_router(object_locks_router)
 api_router.include_router(sync_router)
+api_router.include_router(indoor_router)
 
-# 后续步骤接入：indoor / search / navigation /
+# 后续步骤接入：search / navigation /
 # favorites / attachments / importexport / permissions / contributions / threads

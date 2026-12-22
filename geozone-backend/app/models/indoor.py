@@ -107,6 +107,8 @@ class Connector(Base):
     )
     connector_type: Mapped[str] = mapped_column(String(16), nullable=False)
     floor_ids: Mapped[list[int]] = mapped_column(ARRAY(Integer), nullable=False)
+    # 每层落点 [{level_index, x, y}]（接口 10.5 positions）；from_pos/to_pos 为首/末落点镜像保留
+    positions: Mapped[object | None] = mapped_column(JSONB, nullable=True)
     from_pos: Mapped[object] = mapped_column(JSONB, nullable=False)
     to_pos: Mapped[object] = mapped_column(JSONB, nullable=False)
     bidirectional: Mapped[bool] = mapped_column(
