@@ -74,6 +74,12 @@ def _create_floor(client, headers, building_id, name="1F", level=1, **extra) -> 
     return resp.json()
 
 
+def _platform_type_id(client, headers, code: str) -> str:
+    resp = client.get("/api/v1/object-types/platform", headers=headers)
+    assert resp.status_code == 200, resp.text
+    return next(item["id"] for item in resp.json() if item["code"] == code)
+
+
 def test_building_and_floors_crud(accounts):
     owner, headers, pid = _setup_project(accounts, "bd")
     client = accounts.client
@@ -697,3 +703,177 @@ def test_connectors_flow(accounts):
     assert after_move.json()["to_pos"]["level_index"] == 5
     assert after_move.json()["bidirectional"] is False
     assert after_move.json()["version"] == 4
+
+
+def test_indoor_reference_guards(accounts):
+    _, headers, pid = _setup_project(accounts, "gd")
+    client = accounts.client
+    bid = _create_building(client, headers, pid)["id"]
+    f1 = _create_floor(client, headers, bid, name="1F", level=1, anchor=ANCHOR_AFFINE_A)
+    f2 = _create_floor(client, headers, bid, name="2F", level=2, anchor=ANCHOR_AFFINE_A)
+
+    def create_space(floor_id, name, geom) -> dict:
+        resp = client.post(
+            f"/api/v1/floors/{floor_id}/spaces",
+            headers=headers,
+            json={"name": name, "space_type": "room", "local_geometry": geom},
+        )
+        assert resp.status_code == 201, resp.text
+        return resp.json()
+
+    space_a = create_space(f1["id"], "101", ROOM_A)
+    space_b = create_space(f1["id"], "102", ROOM_B)
+    space_c = create_space(f2["id"], "201", ROOM_A)
+
+    conn = client.post(
+        f"/api/v1/floors/{f1['id']}/connections",
+        headers=headers,
+        json={"space_a_id": space_a["id"], "space_b_id": space_b["id"]},
+    ).json()
+    door = client.post(
+        f"/api/v1/floors/{f1['id']}/doors",
+        headers=headers,
+        json={
+            "local_geometry": {"type": "Point", "coordinates": [10, 4]},
+            "space_a_id": space_a["id"],
+            "space_b_id": space_b["id"],
+        },
+    ).json()
+
+    # 1) 空间被门 / 同层连接引用 → 8.5 删除 422，details 给出计数
+    blocked = client.delete(f"/api/v1/objects/{space_a['id']}", headers=headers)
+    assert blocked.status_code == 422
+    assert blocked.json()["code"] == "VALIDATION_ERROR"
+    assert blocked.json()["details"] == {"doors": 1, "connections": 1}
+    blocked_b = client.delete(f"/api/v1/objects/{space_b['id']}", headers=headers)
+    assert blocked_b.status_code == 422
+    assert blocked_b.json()["details"] == {"doors": 1, "connections": 1}
+
+    # 无引用的空间可删
+    assert client.delete(f"/api/v1/objects/{space_c['id']}", headers=headers).status_code == 204
+
+    # 2) 门无入向引用可直接删；删门后空间仅被连接引用
+    assert client.delete(f"/api/v1/objects/{door['id']}", headers=headers).status_code == 204
+    after_door = client.delete(f"/api/v1/objects/{space_a['id']}", headers=headers)
+    assert after_door.status_code == 422
+    assert after_door.json()["details"] == {"connections": 1}
+
+    # 3) 删除连接后空间释放
+    assert client.delete(f"/api/v1/connections/{conn['id']}", headers=headers).status_code == 204
+    assert client.delete(f"/api/v1/objects/{space_a['id']}", headers=headers).status_code == 204
+    assert client.delete(f"/api/v1/objects/{space_b['id']}", headers=headers).status_code == 204
+
+    # 4) 门引用跨楼层空间 → 8.2 创建与 8.4 更新均 422
+    space_a2 = create_space(f1["id"], "103", ROOM_A)
+    space_c2 = create_space(f2["id"], "202", ROOM_B)
+    door_type_id = _platform_type_id(client, headers, "door")
+    bad_door = client.post(
+        f"/api/v1/projects/{pid}/objects",
+        headers=headers,
+        json={
+            "object_type_id": door_type_id,
+            "name": "跨层门",
+            "floor_id": f1["id"],
+            "local_geometry": {"type": "Point", "coordinates": [1, 1]},
+            "professional": {"door": {"space_a_id": space_c2["id"]}},
+        },
+    )
+    assert bad_door.status_code == 422
+    assert "同一楼层" in bad_door.json()["message"]
+
+    door2 = client.post(
+        f"/api/v1/floors/{f1['id']}/doors",
+        headers=headers,
+        json={
+            "local_geometry": {"type": "Point", "coordinates": [2, 2]},
+            "space_a_id": space_a2["id"],
+        },
+    ).json()
+    bad_patch = client.patch(
+        f"/api/v1/objects/{door2['id']}",
+        headers=headers,
+        json={
+            "professional": {"door": {"space_b_id": space_c2["id"]}},
+            "expected_version": 1,
+        },
+    )
+    assert bad_patch.status_code == 422
+    assert "同一楼层" in bad_patch.json()["message"]
+
+
+def test_building_children_and_connector_guards(accounts):
+    _, headers, pid = _setup_project(accounts, "gc")
+    client = accounts.client
+    bid = _create_building(client, headers, pid)["id"]
+    _create_floor(client, headers, bid, name="1F", level=1, anchor=ANCHOR_AFFINE_A)
+    _create_floor(client, headers, bid, name="2F", level=2, anchor=ANCHOR_AFFINE_A)
+
+    # 5) 通用子对象守卫：建筑的 building_entrance 子对象存在时不可删建筑
+    empty = _create_building(client, headers, pid, name="无楼层楼")
+    entrance_type_id = _platform_type_id(client, headers, "building_entrance")
+    entrance = client.post(
+        f"/api/v1/projects/{pid}/objects",
+        headers=headers,
+        json={
+            "object_type_id": entrance_type_id,
+            "name": "南门",
+            "geometry": {"type": "Point", "coordinates": [121.41, 31.2]},
+            "parent_id": empty["id"],
+        },
+    )
+    assert entrance.status_code == 201, entrance.text
+    blocked_empty = client.delete(f"/api/v1/objects/{empty['id']}", headers=headers)
+    assert blocked_empty.status_code == 422
+    assert blocked_empty.json()["details"] == {"children": 1}
+    assert (
+        client.delete(f"/api/v1/objects/{entrance.json()['id']}", headers=headers).status_code == 204
+    )
+    assert client.delete(f"/api/v1/objects/{empty['id']}", headers=headers).status_code == 204
+
+    # 6) 连接器守卫：8.2 不可创建 connector 类型；8.4 不可改几何；8.7 不可恢复
+    connector_resp = client.post(
+        f"/api/v1/buildings/{bid}/connectors",
+        headers=headers,
+        json={
+            "connector_type": "stairs",
+            "floor_ids": [1, 2],
+            "positions": [
+                {"level_index": 1, "x": 5, "y": 5},
+                {"level_index": 2, "x": 5, "y": 5},
+            ],
+        },
+    )
+    assert connector_resp.status_code == 201, connector_resp.text
+    connector = connector_resp.json()
+    connector_type_id = _platform_type_id(client, headers, "connector")
+    via_objects = client.post(
+        f"/api/v1/projects/{pid}/objects",
+        headers=headers,
+        json={
+            "object_type_id": connector_type_id,
+            "name": "野连接器",
+            "geometry": {"type": "Point", "coordinates": [121.41, 31.2]},
+        },
+    )
+    assert via_objects.status_code == 422
+    assert "10.5" in via_objects.json()["message"]
+
+    geom_patch = client.patch(
+        f"/api/v1/objects/{connector['id']}",
+        headers=headers,
+        json={
+            "geometry": {"type": "Point", "coordinates": [121.42, 31.21]},
+            "expected_version": 1,
+        },
+    )
+    assert geom_patch.status_code == 422
+    name_patch = client.patch(
+        f"/api/v1/objects/{connector['id']}",
+        headers=headers,
+        json={"name": "东楼梯", "expected_version": 1},
+    )
+    assert name_patch.status_code == 200
+    assert name_patch.json()["version"] == 2
+
+    restore = client.post(f"/api/v1/objects/{connector['id']}/restore/1", headers=headers)
+    assert restore.status_code == 422

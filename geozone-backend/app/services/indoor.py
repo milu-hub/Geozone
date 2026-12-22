@@ -779,7 +779,14 @@ class ConnectorService:
             name=name,
             geometry=geometry,
         )
-        out = ObjectService.create_object(db, user, project.id, request, commit=False)
+        out = ObjectService.create_object(
+            db,
+            user,
+            project.id,
+            request,
+            commit=False,
+            allow_connector_type=True,
+        )
 
         connector = Connector(
             object_id=out.id,

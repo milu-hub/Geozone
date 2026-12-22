@@ -361,7 +361,7 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 }
 ```
 
-服务端：几何校验（详细设计 4.4，几何类型需与对象类型 `geometry_kind` 匹配）、自定义字段按当前字段定义校验（缺必填/未知 key/类型或枚举不合法返回 `ATTRIBUTE_VALIDATION_FAILED` 且 `details.field` 指明字段；`attributes_bypass: true` 跳过校验；缺省且定义了 `default_value` 的字段自动填充）；室内对象必须提供 `floor_id` + `local_geometry`（SRID 0 本地米制）并自动派生 WGS84 `geom`；室外对象必须提供 `geometry`（WGS84）；`layer_id`/`region_id`/`parent_id`/`floor_id` 必须属于本项目；`professional` 按 object_type code 映射写入对应专业表（road/building/space/door，同事务落库；road 需 `road_class`，space 需 `space_type` 且必须室内，door 必须室内且引用的 space 需存在）。
+服务端：几何校验（详细设计 4.4，几何类型需与对象类型 `geometry_kind` 匹配）、自定义字段按当前字段定义校验（缺必填/未知 key/类型或枚举不合法返回 `ATTRIBUTE_VALIDATION_FAILED` 且 `details.field` 指明字段；`attributes_bypass: true` 跳过校验；缺省且定义了 `default_value` 的字段自动填充）；室内对象必须提供 `floor_id` + `local_geometry`（SRID 0 本地米制）并自动派生 WGS84 `geom`；室外对象必须提供 `geometry`（WGS84）；`layer_id`/`region_id`/`parent_id`/`floor_id` 必须属于本项目；`professional` 按 object_type code 映射写入对应专业表（road/building/space/door，同事务落库；road 需 `road_class`，space 需 `space_type` 且必须室内，door 必须室内、引用的 space 需存在**并与门位于同一楼层**）；**连接器（object_type.code=`connector`）不允许经本端点或 8.9 同步创建**，须走 10.5（否则 422 `VALIDATION_ERROR`）。
 **201** = 8.1 单对象（含 `professional`）。**错误：** `GEOMETRY_INVALID`、`ATTRIBUTE_VALIDATION_FAILED`（details 指明字段）、`SRID_MISMATCH`、`VALIDATION_ERROR`、`NOT_FOUND`（关联对象/类型/楼层不存在）。
 
 ### 8.3 GET /api/v1/objects/{object_id}（view）→ 8.1 单对象 + `ETag`（对象 version）
@@ -372,6 +372,7 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 请求：可变字段任意子集（`name`/`description`/`geometry`/`local_geometry`/`floor_id`/`layer_id`/`region_id`/`parent_id`/`tags`/`style`/`custom_attributes`/`visibility`/`status`/`professional`；`custom_attributes` 为整体替换并按字段定义完整校验，`attributes_bypass` 可跳过）+ **`expected_version`（必填，版本号即 map_objects.version，专业表不单独维护版本）**。
 - 室内对象改 `local_geometry`/`floor_id` 自动重算派生 `geom`（space 同步重算 `area_m2`、door/space 同步 `floor_id`）；室内转室外需提供 `geometry`（否则保留原派生几何并清除 local_geom）。
+- 门（door）专业属性改 `space_a_id`/`space_b_id` 时须与门同楼层（422 `VALIDATION_ERROR`）；**连接器对象**（object_type.code=connector）仅允许修改元数据（`name`/`description`/`tags`/`style`/`custom_attributes`/`visibility`/`status`），`geometry`/`local_geometry`/`floor_id`/`professional` 返回 **422 `VALIDATION_ERROR`**（位置/楼层经 10.6 修改）。
 - 若对象被他人持锁（8.8）→ `409 LOCK_HELD_BY_OTHER`；自己持锁必须携带匹配的 `X-Lock-Token`。
 **200：** 更新后对象（version+1；无实际变化时仅校验版本、不递增版本）。
 **409：** `OBJECT_VERSION_CONFLICT`，details 含 `latest_version` 与 `latest_object`（最新对象完整内容）。
@@ -381,7 +382,13 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 支持 `X-Lock-Token`（锁校验同 8.4）；写 `edit_logs(action=delete)`。
 
-> buildings/spaces/doors 的删除统一走本端点（专业行随对象软删不再可见）；floor 的删除走 9.6。**建筑级联守卫**：建筑下存在未删除楼层时返回 **422 `VALIDATION_ERROR`**（details: `floors` 数量），需先经 9.6 删除楼层。
+> buildings/spaces/doors 的删除统一走本端点（专业行随对象软删不再可见）；floor 的删除走 9.6。
+>
+> **引用完整性守卫**（存在依赖时 **422 `VALIDATION_ERROR`**，`details` 为各类依赖计数，须先解除引用）：
+> - 任意对象：存在未删除子对象（`parent_id` 指向本对象，如 building_entrance）→ `children`；
+> - 建筑：未删除楼层 `floors`、未删除跨层连接器 `connectors`（楼层须先经 9.6 删除）；
+> - 空间：未删除门 `doors`（`space_a_id`/`space_b_id`）、同层连接 `connections`；
+> - 门、跨层连接器：无入向引用，可直接删除；同层连接走 10.4 删除。
 
 ### 8.6 GET /api/v1/objects/{object_id}/history（view）— 版本历史
 
@@ -389,8 +396,8 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ### 8.7 POST /api/v1/objects/{object_id}/restore/{version}（edit）— 恢复到指定版本
 
-从 `object_versions` 重放目标版本快照（通用字段 + 几何 + 专业属性）：**生成新版本（当前版本 +1）**，写新快照与 `edit_logs(action=restore, summary.target_version)`。目标版本等于当前版本时幂等返回当前对象。
-**响应 200：** 恢复后的对象（新版本号）。**错误：** `NOT_FOUND`（对象或目标版本不存在）、`VALIDATION_ERROR`（快照非法）、`LOCK_HELD_BY_OTHER`。
+从 `object_versions` 重放目标版本快照（通用字段 + 几何 + 专业属性）：**生成新版本（当前版本 +1）**，写新快照与 `edit_logs(action=restore, summary.target_version)`。目标版本等于当前版本时幂等返回当前对象。连接器对象（object_type.code=connector）不支持版本恢复（快照不含 connectors 专业数据），返回 **422 `VALIDATION_ERROR`**，请经 10.6 调整。
+**响应 200：** 恢复后的对象（新版本号）。**错误：** `NOT_FOUND`（对象或目标版本不存在）、`VALIDATION_ERROR`（快照非法 / 连接器不支持恢复）、`LOCK_HELD_BY_OTHER`。
 
 ### 8.8 编辑锁（在线协作）
 

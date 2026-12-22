@@ -26,7 +26,6 @@ from app.models.governance import EditLog, ObjectVersion
 from app.models.indoor import Floor
 from app.models.map import AttributeDefinition, MapLayer, MapObject, ObjectType, Region
 from app.models.user import User
-from app.repositories.indoor import BuildingRepository, FloorRepository
 from app.repositories.layer import LayerRepository
 from app.repositories.object import ChunkFilter, ObjectRepository
 from app.repositories.object_type import AttributeDefinitionRepository, ObjectTypeRepository
@@ -41,6 +40,7 @@ from app.schemas.object import (
     ObjectUpdateRequest,
 )
 from app.services import professional as prof
+from app.services.object_guards import check_object_deletable
 from app.services.object_lock import ObjectLockService
 from app.services.object_snapshot import apply_snapshot, build_snapshot
 from app.services.permission import PermissionService
@@ -412,13 +412,20 @@ class ObjectService:
         *,
         preset_id: uuid.UUID | None = None,
         commit: bool = True,
+        allow_connector_type: bool = False,
     ) -> ObjectOut:
         project = ProjectRepository.get(db, project_id)
         if project is None:
             raise NotFound("项目不存在")
         PermissionService.require_project(db, project, user, PermissionLevel.EDIT.value)
         return ObjectService._create_impl(
-            db, user, project_id, payload, preset_id=preset_id, commit=commit
+            db,
+            user,
+            project_id,
+            payload,
+            preset_id=preset_id,
+            commit=commit,
+            allow_connector_type=allow_connector_type,
         )
 
     @staticmethod
@@ -430,12 +437,15 @@ class ObjectService:
         *,
         preset_id: uuid.UUID | None = None,
         commit: bool = True,
+        allow_connector_type: bool = False,
     ) -> ObjectOut:
         object_type = ObjectTypeRepository.get(db, payload.object_type_id)
         if object_type is None:
             raise NotFound("对象类型不存在")
         if object_type.project_id not in (None, project_id):
             raise ValidationFailed("对象类型不属于该项目")
+        if object_type.code == "connector" and not allow_connector_type:
+            raise ValidationFailed("连接器请通过 10.5 接口创建（需楼层落点约束）")
         allowed = _allowed_types(object_type.geometry_kind)
 
         if payload.layer_id is not None:
@@ -582,6 +592,10 @@ class ObjectService:
             raise NotFound("对象类型不存在")
         allowed = _allowed_types(object_type.geometry_kind)
         code = _professional_code(object_type)
+        if object_type.code == "connector":
+            guarded = mutable_fields & {"geometry", "local_geometry", "floor_id", "professional"}
+            if guarded:
+                raise ValidationFailed("连接器的位置/楼层请通过 10.6 接口修改")
         changed: set[str] = set()
 
         # ---- 前置校验（全部通过后才改写对象）----
@@ -749,14 +763,8 @@ class ObjectService:
         PermissionService.require_object(db, obj, user, PermissionLevel.EDIT.value)
         if not skip_lock_check:
             ObjectLockService.ensure_write_allowed(object_id, user.id, lock_token)
-        # 建筑级联守卫：建筑下仍有未删除楼层时不允许删除（楼层需先经 9.6 删除）
-        if BuildingRepository.get(db, obj.id) is not None:
-            floor_count = FloorRepository.count_for_building(db, obj.id)
-            if floor_count:
-                raise ValidationFailed(
-                    "建筑下存在楼层，无法删除",
-                    details={"floors": floor_count},
-                )
+        # 引用完整性守卫：建筑有楼层/连接器、空间被门/连接引用、任意对象有子对象时不可删
+        check_object_deletable(db, obj)
         old_version = obj.version
         obj.deleted_at = datetime.now(UTC)
         EditLogRepository.add(
@@ -820,6 +828,8 @@ class ObjectService:
 
         object_type = ObjectTypeRepository.get(db, obj.object_type_id, include_deleted=True)
         code = _professional_code(object_type)
+        if object_type is not None and object_type.code == "connector":
+            raise ValidationFailed("连接器不支持版本恢复，请通过 10.6 接口调整")
         old_version = obj.version
         try:
             apply_snapshot(obj, snapshot.data)

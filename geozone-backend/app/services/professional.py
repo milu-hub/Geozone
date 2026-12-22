@@ -91,14 +91,20 @@ def polygon_area(local_geom: object | None) -> float | None:
     return None
 
 
-def _validate_space_refs(db: Session, fields: dict[str, Any]) -> None:
+def _validate_space_refs(
+    db: Session, fields: dict[str, Any], floor_id: uuid.UUID | None = None
+) -> None:
+    """门的 space_a/space_b 必须存在且（若给出 floor_id）与门位于同一楼层。"""
     for key in ("space_a_id", "space_b_id"):
         value = fields.get(key)
         if value is None:
             continue
         ref = db.get(MapObject, value)
-        if db.get(Space, value) is None or ref is None or ref.deleted_at is not None:
+        space = db.get(Space, value)
+        if space is None or ref is None or ref.deleted_at is not None:
             raise ValidationFailed(f"{key} 指定的空间不存在")
+        if floor_id is not None and space.floor_id != floor_id:
+            raise ValidationFailed(f"{key} 指定的空间必须与门位于同一楼层")
 
 
 def _serialize_row(code: str, row: Any) -> dict[str, Any]:
@@ -192,7 +198,7 @@ def create_professional(
     elif code == "door":
         if obj.floor_id is None:
             raise ValidationFailed("door 对象必须设置 floor_id（室内对象）")
-        _validate_space_refs(db, fields)
+        _validate_space_refs(db, fields, obj.floor_id)
         db.add(
             Door(
                 object_id=obj.id,
@@ -278,7 +284,7 @@ def update_professional(
     # door
     if obj.floor_id is None:
         raise ValidationFailed("door 对象必须设置 floor_id（室内对象）")
-    _validate_space_refs(db, fields)
+    _validate_space_refs(db, fields, obj.floor_id)
     if row is None:
         db.add(
             Door(
@@ -417,6 +423,13 @@ def restore_professional_snapshot(
     else:
         if obj.floor_id is None:
             raise ValueError("door 快照缺少楼层")
+        for key in ("space_a_id", "space_b_id"):
+            sid = fields.get(key)
+            if sid is None:
+                continue
+            space = db.get(Space, sid)
+            if space is None or space.floor_id != obj.floor_id:
+                raise ValueError(f"{key} 快照引用的空间不在该楼层")
         door_values = {
             "floor_id": obj.floor_id,
             "space_a_id": fields.get("space_a_id"),
