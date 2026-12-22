@@ -12,6 +12,7 @@ from app.api.navigation import router as navigation_router
 from app.api.object_locks import router as object_locks_router
 from app.api.object_types import router as object_types_router
 from app.api.objects import router as objects_router
+from app.api.permissions import router as permissions_router
 from app.api.projects import router as projects_router
 from app.api.regions import router as regions_router
 from app.api.search import router as search_router
@@ -40,5 +41,6 @@ api_router.include_router(navigation_router)
 api_router.include_router(favorites_router)
 api_router.include_router(attachments_router)
 api_router.include_router(importexport_router)
+api_router.include_router(permissions_router)
 
-# 后续步骤接入：permissions / contributions
+# 后续步骤接入：contributions

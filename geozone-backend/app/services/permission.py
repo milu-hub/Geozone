@@ -1,7 +1,8 @@
 """权限判定：工作空间角色基线 + 显式 ACL + 资源创建者（详细设计 7.2）。
 
 级别序：view < edit < manage；工作空间角色映射：viewer=view, editor=edit, owner=manage。
-结果未做 Redis 缓存（permissions 写接口尚未落地，避免缓存失效链路不完整时出现脏权限）。
+结果未做 Redis 缓存：权限判定实时查库，ACL 写入（16.x）立即生效；
+避免成员角色变更/删除时缓存失效链路不完整导致脏权限。
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from app.models.enums import (
     WorkspaceRole,
 )
 from app.models.governance import Permission
-from app.models.map import MapObject, MapProject
+from app.models.map import MapLayer, MapObject, MapProject, Region
 from app.models.user import User, Workspace
 from app.repositories.permission import PermissionRepository, grantee_conditions
 from app.repositories.project import ProjectRepository
@@ -139,6 +140,66 @@ class PermissionService:
         role = roles.get(project.id)
         if role is None:
             raise Forbidden("无权访问该项目")
+        if LEVEL_RANK[_role_to_level(role)] < LEVEL_RANK[level]:
+            raise Forbidden("无权限执行此操作")
+        return role
+
+    # ---- 区域/图层权限（接口 16.x 分享；详细设计 7.2：显式 ACL → 项目 → 工作空间）----
+
+    @staticmethod
+    def region_role(db: Session, region: Region, user: User) -> str | None:
+        """区域有效角色：显式 ACL（区域）+ 所属项目权限。"""
+        workspace_roles = PermissionService.user_workspace_roles(db, user.id)
+        levels: list[str] = []
+        project = ProjectRepository.get(db, region.project_id)
+        if project is not None:
+            role = PermissionService.project_roles(
+                db, [project], user.id, workspace_roles=workspace_roles
+            ).get(project.id)
+            if role is not None:
+                levels.append(_role_to_level(role))
+        levels.extend(
+            PermissionRepository.levels_map(
+                db, ResourceType.REGION.value, [region.id], user.id, list(workspace_roles)
+            ).get(region.id, [])
+        )
+        return _best_role(levels)
+
+    @staticmethod
+    def require_region(db: Session, region: Region, user: User, level: str) -> str:
+        """要求对区域具备指定级别；返回有效角色，无权/级别不足 403。"""
+        role = PermissionService.region_role(db, region, user)
+        if role is None:
+            raise Forbidden("无权访问该区域")
+        if LEVEL_RANK[_role_to_level(role)] < LEVEL_RANK[level]:
+            raise Forbidden("无权限执行此操作")
+        return role
+
+    @staticmethod
+    def layer_role(db: Session, layer: MapLayer, user: User) -> str | None:
+        """图层有效角色：显式 ACL（图层）+ 所属项目权限。"""
+        workspace_roles = PermissionService.user_workspace_roles(db, user.id)
+        levels: list[str] = []
+        project = ProjectRepository.get(db, layer.project_id)
+        if project is not None:
+            role = PermissionService.project_roles(
+                db, [project], user.id, workspace_roles=workspace_roles
+            ).get(project.id)
+            if role is not None:
+                levels.append(_role_to_level(role))
+        levels.extend(
+            PermissionRepository.levels_map(
+                db, ResourceType.LAYER.value, [layer.id], user.id, list(workspace_roles)
+            ).get(layer.id, [])
+        )
+        return _best_role(levels)
+
+    @staticmethod
+    def require_layer(db: Session, layer: MapLayer, user: User, level: str) -> str:
+        """要求对图层具备指定级别；返回有效角色，无权/级别不足 403。"""
+        role = PermissionService.layer_role(db, layer, user)
+        if role is None:
+            raise Forbidden("无权访问该图层")
         if LEVEL_RANK[_role_to_level(role)] < LEVEL_RANK[level]:
             raise Forbidden("无权限执行此操作")
         return role

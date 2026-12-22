@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.models.enums import GranteeType, ResourceType
 from app.models.governance import Permission
+from app.models.user import User, Workspace
 
 
 def grantee_conditions(user_id: uuid.UUID, workspace_ids: list[uuid.UUID]) -> list:
@@ -86,3 +87,78 @@ class PermissionRepository:
             .distinct()
         ).all()
         return list(rows)
+
+    # ---- ACL CRUD（接口 16.x）----
+
+    @staticmethod
+    def list_for_resource(
+        db: Session, resource_type: str, resource_id: uuid.UUID
+    ) -> list[Permission]:
+        stmt = (
+            select(Permission)
+            .where(
+                Permission.resource_type == resource_type,
+                Permission.resource_id == resource_id,
+            )
+            .order_by(Permission.created_at, Permission.id)
+        )
+        return list(db.scalars(stmt))
+
+    @staticmethod
+    def get(db: Session, permission_id: uuid.UUID) -> Permission | None:
+        return db.get(Permission, permission_id)
+
+    @staticmethod
+    def find_duplicate(
+        db: Session,
+        resource_type: str,
+        resource_id: uuid.UUID,
+        grantee_type: str,
+        grantee_id: uuid.UUID | None,
+        level: str,
+    ) -> Permission | None:
+        """按完整唯一键查重；PostgreSQL 唯一约束对 NULL 不判等，public 授权需显式查重。"""
+        grantee_cond = (
+            Permission.grantee_id.is_(None)
+            if grantee_id is None
+            else Permission.grantee_id == grantee_id
+        )
+        return db.scalar(
+            select(Permission).where(
+                Permission.resource_type == resource_type,
+                Permission.resource_id == resource_id,
+                Permission.grantee_type == grantee_type,
+                grantee_cond,
+                Permission.level == level,
+            )
+        )
+
+    @staticmethod
+    def add(db: Session, permission: Permission) -> Permission:
+        db.add(permission)
+        return permission
+
+    @staticmethod
+    def delete(db: Session, permission: Permission) -> None:
+        db.delete(permission)
+
+    @staticmethod
+    def grantee_names(
+        db: Session,
+        user_ids: set[uuid.UUID],
+        workspace_ids: set[uuid.UUID],
+    ) -> tuple[dict[uuid.UUID, str], dict[uuid.UUID, str]]:
+        """批量查询授权对象的展示名（用户昵称 / 工作空间名）。"""
+        user_names: dict[uuid.UUID, str] = {}
+        if user_ids:
+            rows = db.execute(
+                select(User.id, User.nickname).where(User.id.in_(user_ids))
+            ).all()
+            user_names = {row[0]: str(row[1]) for row in rows}
+        workspace_names: dict[uuid.UUID, str] = {}
+        if workspace_ids:
+            rows = db.execute(
+                select(Workspace.id, Workspace.name).where(Workspace.id.in_(workspace_ids))
+            ).all()
+            workspace_names = {row[0]: str(row[1]) for row in rows}
+        return user_names, workspace_names

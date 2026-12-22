@@ -761,16 +761,32 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ## 16. 分享与权限
 
+ACL 存储于 `permissions` 多态表，管理权限沿用详细设计 7.2 判定（显式 ACL → project → workspace 角色；创建者/owner 具备 manage）。授权与撤销立即生效（权限判定实时查库）。
+
 ### 16.1 GET /api/v1/resources/{resource_type}/{resource_id}/permissions（manage）
 
-resource_type：project/region/layer/object。**200：** ACL 列表。
+resource_type：project/region/layer/object。**200：** ACL 列表（按 created_at 升序）：
+
+```json
+[ { "id": "0198…", "resource_type": "project", "resource_id": "0197…",
+  "grantee_type": "user", "grantee_id": "0196…", "grantee_name": "张三",
+  "level": "view", "created_by": "0195…", "created_at": "2026-12-22T03:00:00Z" } ]
+```
+
+`grantee_name`：user 为昵称、workspace 为空间名、public 为 null。**错误：** 资源不存在 `NOT_FOUND`（404）、无 manage `FORBIDDEN`（403）。
 
 ### 16.2 POST /api/v1/resources/{resource_type}/{resource_id}/permissions（manage）
 
-请求：`{ "grantee_type": "user|workspace|public", "grantee_id"?, "level": "view|edit|manage" }` → **201**。
-**错误：** `PERMISSION_REDUNDANT`（409 重复授权）、`GRANTEE_NOT_FOUND`。
+请求：`{ "grantee_type": "user|workspace|public", "grantee_id"?, "level": "view|edit|manage" }`
+- `grantee_type=user/workspace` 时 `grantee_id` 必填且目标须存在（软删用户视作不存在）；`public` 时禁止携带 `grantee_id`。
+- 同一资源 + grantee + level 重复授权返回 409 `PERMISSION_REDUNDANT`；同一 grantee 可追加不同 level，权限判定取最高级别。
+
+**201：** 单条 ACL（字段同 16.1 列表项）。
+**错误：** `PERMISSION_REDUNDANT`（409）、`GRANTEE_NOT_FOUND`（404）、参数校验失败 422 `VALIDATION_ERROR`。
 
 ### 16.3 DELETE /api/v1/permissions/{permission_id}（manage）→ 204
+
+**错误：** 权限记录不存在 `NOT_FOUND`（404）、所属资源不存在 404、无 manage `FORBIDDEN`（403）。
 
 ---
 
