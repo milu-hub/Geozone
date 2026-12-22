@@ -891,5 +891,6 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 | 9 | 新增 navigation_history 表（覆盖核对补） | 概要 7"第一版保留导航历史与轨迹记录"落地 |
 | 10 | favorites 改多态 target_type/target_id（覆盖核对补） | 概要收藏含地点、常用地址与收藏路线；routes/regions 为独立表，单 object_id 无法表达 |
 | 11 | 对象存储实现 MinIO → RustFS（2026-12-22） | MinIO 官方 Docker 镜像全渠道不可得（Docker Hub/quay/镜像源）；改选 S3 兼容的 RustFS，S3 API + 预签名协议与 `S3_*` 配置不变，应用代码仅保留 minio-py SDK 作 S3 客户端；仅 compose storage 镜像与容器环境变量调整 |
+| 12 | 接口实现细化（2026-12-22，8.x 落地时） | ① `object_versions.data` 增 `"professional"` 子键承载 roads/buildings/spaces/doors 快照，项目/对象回滚同步恢复专业行；② 离线同步 create 的 `payload.project_id` 必填、可选 `object_id` 供客户端预生成 ID，失败操作返回 `status=failed` + `error` 并释放幂等键；③ 对象类型软删后同 code 重建复用原记录（清空旧字段）；④ 平台预置对象类型暂无种子数据（`/object-types/platform` 返回库中已有行）；⑤ PATCH 室内对象自动重算派生 geom 并同步 space 面积/door·space 楼层 |
 
 **冲突时以概要设计为准的原则不变；以上差异均为"细化不违背"。**

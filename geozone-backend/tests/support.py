@@ -80,30 +80,41 @@ class AccountFactory:
 
     def cleanup(self) -> None:
         with engine.begin() as conn:
+            uids: list[Any] = []
             for username in self.usernames:
                 uid = conn.execute(
                     text("SELECT id FROM users WHERE username = :u"), {"u": username}
                 ).scalar()
-                if uid is None:
-                    continue
-                self._delete_projects(conn, uid)
+                if uid is not None:
+                    uids.append(uid)
+
+            if uids:
+                params = {f"u{i}": uid for i, uid in enumerate(uids)}
+                uid_list = ", ".join(f":u{i}" for i in range(len(uids)))
+                self._delete_projects(conn, uid_list, params)
                 conn.execute(
-                    text("DELETE FROM permissions WHERE created_by = :uid"), {"uid": uid}
+                    text(f"DELETE FROM permissions WHERE created_by IN ({uid_list})"), params
                 )
-                conn.execute(text("DELETE FROM refresh_tokens WHERE user_id = :uid"), {"uid": uid})
-                conn.execute(text("DELETE FROM favorites WHERE user_id = :uid"), {"uid": uid})
                 conn.execute(
-                    text("DELETE FROM navigation_history WHERE user_id = :uid"), {"uid": uid}
+                    text(f"DELETE FROM refresh_tokens WHERE user_id IN ({uid_list})"), params
+                )
+                conn.execute(
+                    text(f"DELETE FROM favorites WHERE user_id IN ({uid_list})"), params
+                )
+                conn.execute(
+                    text(f"DELETE FROM navigation_history WHERE user_id IN ({uid_list})"), params
                 )
                 conn.execute(
                     text(
-                        "DELETE FROM workspace_members WHERE user_id = :uid OR workspace_id IN "
-                        "(SELECT id FROM workspaces WHERE owner_id = :uid)"
+                        f"DELETE FROM workspace_members WHERE user_id IN ({uid_list}) OR "
+                        f"workspace_id IN (SELECT id FROM workspaces WHERE owner_id IN ({uid_list}))"
                     ),
-                    {"uid": uid},
+                    params,
                 )
-                conn.execute(text("DELETE FROM workspaces WHERE owner_id = :uid"), {"uid": uid})
-                conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
+                conn.execute(
+                    text(f"DELETE FROM workspaces WHERE owner_id IN ({uid_list})"), params
+                )
+                conn.execute(text(f"DELETE FROM users WHERE id IN ({uid_list})"), params)
 
             # 测试创建的平台预置对象类型（统一 tst_ 前缀，project_id IS NULL）
             conn.execute(
@@ -127,23 +138,26 @@ class AccountFactory:
                     redis.delete(key)
             for key in list(redis.scan_iter("gz:dev:auth:pub:jti:*")):
                 redis.delete(key)
+            for pattern in ("gz:dev:lock:pub:obj:*", "gz:dev:opid:pub:*"):
+                for key in list(redis.scan_iter(pattern)):
+                    redis.delete(key)
         except Exception:  # noqa: BLE001 - 清理失败不影响测试结论
             pass
 
     @staticmethod
-    def _delete_projects(conn: Any, uid: str) -> None:
-        """删除用户名下/其空间内项目的全部关联数据（按外键依赖倒序）。"""
+    def _delete_projects(conn: Any, uid_list: str, params: dict[str, Any]) -> None:
+        """按测试用户集合删除其项目全部关联数据（按外键依赖倒序）。"""
         pids = (
-            "SELECT id FROM map_projects WHERE created_by = :uid OR workspace_id IN "
-            "(SELECT id FROM workspaces WHERE owner_id = :uid)"
+            f"SELECT id FROM map_projects WHERE created_by IN ({uid_list}) OR workspace_id IN "
+            f"(SELECT id FROM workspaces WHERE owner_id IN ({uid_list}))"
         )
         object_ids = f"SELECT id FROM map_objects WHERE project_id IN ({pids})"
         floor_ids = (
             "SELECT id FROM floors WHERE building_id IN "
             f"(SELECT object_id FROM buildings WHERE object_id IN ({object_ids}))"
         )
-        params = {"uid": uid}
         statements = [
+            f"UPDATE map_objects SET floor_id = NULL WHERE project_id IN ({pids})",
             f"DELETE FROM connections WHERE floor_id IN ({floor_ids})",
             f"DELETE FROM doors WHERE object_id IN ({object_ids}) OR floor_id IN ({floor_ids})",
             f"DELETE FROM spaces WHERE object_id IN ({object_ids})",
@@ -151,8 +165,9 @@ class AccountFactory:
             f"DELETE FROM floors WHERE id IN ({floor_ids})",
             f"DELETE FROM buildings WHERE object_id IN ({object_ids})",
             f"DELETE FROM roads WHERE object_id IN ({object_ids})",
-            f"DELETE FROM edit_logs WHERE object_id IN ({object_ids}) OR user_id = :uid",
-            f"DELETE FROM object_versions WHERE object_id IN ({object_ids})",
+            f"DELETE FROM edit_logs WHERE object_id IN ({object_ids}) OR user_id IN ({uid_list})",
+            f"DELETE FROM object_versions WHERE object_id IN ({object_ids}) OR "
+            f"created_by IN ({uid_list})",
             f"UPDATE map_objects SET parent_id = NULL WHERE project_id IN ({pids})",
             f"DELETE FROM map_objects WHERE project_id IN ({pids})",
             "DELETE FROM attribute_definitions WHERE object_type_id IN "
@@ -161,8 +176,9 @@ class AccountFactory:
             f"DELETE FROM map_layers WHERE project_id IN ({pids})",
             f"UPDATE regions SET parent_id = NULL WHERE project_id IN ({pids})",
             f"DELETE FROM regions WHERE project_id IN ({pids})",
-            f"DELETE FROM map_versions WHERE project_id IN ({pids})",
-            f"DELETE FROM map_templates WHERE source_project_id IN ({pids}) OR created_by = :uid",
+            f"DELETE FROM map_versions WHERE project_id IN ({pids}) OR created_by IN ({uid_list})",
+            f"DELETE FROM map_templates WHERE source_project_id IN ({pids}) OR "
+            f"created_by IN ({uid_list})",
             f"DELETE FROM map_projects WHERE id IN ({pids})",
         ]
         for sql in statements:

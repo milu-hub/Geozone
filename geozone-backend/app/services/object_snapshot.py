@@ -22,8 +22,11 @@ from app.spatial.geometry import geom_to_geojson
 _REQUIRED_KEYS = ("name", "object_type_id", "geom")
 
 
-def build_snapshot(obj: MapObject) -> dict:
-    """把 MapObject 当前状态转为可入库的 JSONB 全量快照。"""
+def build_snapshot(obj: MapObject, professional: dict | None = None) -> dict:
+    """把 MapObject 当前状态转为可入库的 JSONB 全量快照。
+
+    professional 为专业属性快照（如 {"road": {...}}），无专业表时传 None。
+    """
     return {
         "name": obj.name,
         "description": obj.description,
@@ -39,6 +42,7 @@ def build_snapshot(obj: MapObject) -> dict:
         "status": obj.status,
         "geom": geom_to_geojson(obj.geom),
         "local_geom": geom_to_geojson(obj.local_geom),
+        "professional": professional,
     }
 
 

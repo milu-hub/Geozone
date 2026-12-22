@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 
+from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.governance import EditLog, ObjectVersion
@@ -27,3 +28,12 @@ class EditLogRepository:
     def add(db: Session, log: EditLog) -> EditLog:
         db.add(log)
         return log
+
+    @staticmethod
+    def list_for_object(db: Session, object_id: uuid.UUID) -> list[EditLog]:
+        rows = db.scalars(
+            select(EditLog)
+            .where(EditLog.object_id == object_id)
+            .order_by(EditLog.created_at.desc(), EditLog.id.desc())
+        ).all()
+        return list(rows)

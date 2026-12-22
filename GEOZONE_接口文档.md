@@ -306,21 +306,24 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 | 查询参数 | 说明 |
 |---|---|
-| bbox | `minLng,minLat,maxLng,maxLat`（WGS84 度） |
+| bbox | `minLng,minLat,maxLng,maxLat`（WGS84 度；非法或越界 422 `VALIDATION_ERROR`） |
 | floor_id | 指定楼层（室内分块） |
-| type / layer_id / region_id | 过滤 |
+| type | 对象类型 id（UUID）或 code |
+| layer_id / region_id | 过滤 |
 | q | 名称子串（走 pg_trgm） |
-| updated_since | 增量游标（ISO8601） |
+| updated_since | 增量游标（ISO8601，严格大于该时间） |
 | page / page_size | 分块内分页 |
 
-**200 响应头：** `ETag`（本过滤维度最大 version 聚合哈希）、`X-Total-Count`。
-**200 items[]（室外对象）：**
+**200 响应头：** `ETag`（过滤维度 + 分页聚合哈希）、`X-Total-Count`；请求携带匹配 `If-None-Match` 返回 **304**（仍带 ETag / X-Total-Count）。
+**200 响应体（分页信封）：** `{ "items": [...], "page", "page_size", "total", "next_since" }`，`next_since` 为本页最大 `updated_at`（空页回显请求的 `updated_since` 或 null）。
+**items[]（室外对象）：**
 
 ```json
 {
-  "id": "0195…", "object_type_id": "0193…", "layer_id": null, "region_id": "0196…",
-  "name": "3 号温室", "description": "",
+  "id": "0195…", "project_id": "0192…", "object_type_id": "0193…", "layer_id": null, "region_id": "0196…",
+  "parent_id": null, "name": "3 号温室", "description": "",
   "geometry": { "type": "Polygon", "coordinates": [ … ] },
+  "local_geometry": null,
   "floor_id": null,
   "tags": ["温室"], "style": {}, "custom_attributes": { "crop": "番茄" },
   "visibility": "private", "status": "draft",
@@ -329,7 +332,7 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 }
 ```
 
-室内对象把 `geometry` 换为 `local_geometry`，并多 `floor_id`。响应尾附 `"next_since": "…"`。
+室内对象（`floor_id` 非空）：`local_geometry` 为楼层本地米制坐标（GeoJSON），响应中 `geometry` 为 null（WGS84 几何由楼层 `anchor` 自动派生并参与 bbox 查询）。
 
 **professional 子对象：** 具有专业表的对象（road/building/space/door）在响应中附带 `professional` 字段，例如：
 
@@ -358,36 +361,45 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 }
 ```
 
-服务端：几何校验（详细设计 4.4）、自定义字段按当前 schema_version 校验、室内对象自动派生 geom；`professional` 按 object_type 映射写入对应专业表（road/building/space/door），同事务落库。
-**201** = 8.1 单对象。**错误：** `GEOMETRY_INVALID`、`ATTRIBUTE_VALIDATION_FAILED`（details 指明字段）、`SRID_MISMATCH`。
+服务端：几何校验（详细设计 4.4，几何类型需与对象类型 `geometry_kind` 匹配）、自定义字段按当前字段定义校验（缺必填/未知 key/类型或枚举不合法返回 `ATTRIBUTE_VALIDATION_FAILED` 且 `details.field` 指明字段；`attributes_bypass: true` 跳过校验；缺省且定义了 `default_value` 的字段自动填充）；室内对象必须提供 `floor_id` + `local_geometry`（SRID 0 本地米制）并自动派生 WGS84 `geom`；室外对象必须提供 `geometry`（WGS84）；`layer_id`/`region_id`/`parent_id`/`floor_id` 必须属于本项目；`professional` 按 object_type code 映射写入对应专业表（road/building/space/door，同事务落库；road 需 `road_class`，space 需 `space_type` 且必须室内，door 必须室内且引用的 space 需存在）。
+**201** = 8.1 单对象（含 `professional`）。**错误：** `GEOMETRY_INVALID`、`ATTRIBUTE_VALIDATION_FAILED`（details 指明字段）、`SRID_MISMATCH`、`VALIDATION_ERROR`、`NOT_FOUND`（关联对象/类型/楼层不存在）。
 
-### 8.3 GET /api/v1/objects/{object_id}（view）→ 8.1 单对象 + `ETag`
+### 8.3 GET /api/v1/objects/{object_id}（view）→ 8.1 单对象 + `ETag`（对象 version）
+
+支持 `If-None-Match`，匹配返回 **304**。
 
 ### 8.4 PATCH /api/v1/objects/{object_id}（edit）
 
-请求：可变字段任意子集（含 `professional` 子对象，用于修改道路/建筑/空间/门的专业属性）+ **`expected_version`（必填，版本号即 map_objects.version，专业表不单独维护版本）**。
-**200：** 更新后对象（version+1）。
-**409：** `OBJECT_VERSION_CONFLICT`，details 含最新对象。
+请求：可变字段任意子集（`name`/`description`/`geometry`/`local_geometry`/`floor_id`/`layer_id`/`region_id`/`parent_id`/`tags`/`style`/`custom_attributes`/`visibility`/`status`/`professional`；`custom_attributes` 为整体替换并按字段定义完整校验，`attributes_bypass` 可跳过）+ **`expected_version`（必填，版本号即 map_objects.version，专业表不单独维护版本）**。
+- 室内对象改 `local_geometry`/`floor_id` 自动重算派生 `geom`（space 同步重算 `area_m2`、door/space 同步 `floor_id`）；室内转室外需提供 `geometry`（否则保留原派生几何并清除 local_geom）。
+- 若对象被他人持锁（8.8）→ `409 LOCK_HELD_BY_OTHER`；自己持锁必须携带匹配的 `X-Lock-Token`。
+**200：** 更新后对象（version+1；无实际变化时仅校验版本、不递增版本）。
+**409：** `OBJECT_VERSION_CONFLICT`，details 含 `latest_version` 与 `latest_object`（最新对象完整内容）。
+**错误：** `GEOMETRY_INVALID`、`ATTRIBUTE_VALIDATION_FAILED`、`SRID_MISMATCH`、`LOCK_HELD_BY_OTHER`。
 
 ### 8.5 DELETE /api/v1/objects/{object_id}（edit）→ 204（软删除）
 
-> buildings/spaces/doors 的删除统一走本端点（级联软删专业行）；floor 的删除走 9.6。
+支持 `X-Lock-Token`（锁校验同 8.4）；写 `edit_logs(action=delete)`。
+
+> buildings/spaces/doors 的删除统一走本端点（专业行随对象软删不再可见）；floor 的删除走 9.6。
 
 ### 8.6 GET /api/v1/objects/{object_id}/history（view）— 版本历史
 
-**200：** `[{ "version": 3, "user_id", "action": "update", "summary": { "changed": ["name"] }, "created_at" }]`（来自 edit_logs）。
+**200：** `[{ "version": 3, "user_id", "action": "create|update|delete|restore|rollback", "summary": { "changed": ["name"] }, "created_at" }]`（来自 edit_logs，按时间倒序；delete 的 version 为删除前版本）。
 
 ### 8.7 POST /api/v1/objects/{object_id}/restore/{version}（edit）— 恢复到指定版本
 
-**响应 200：** 恢复后的对象（新版本号）。
+从 `object_versions` 重放目标版本快照（通用字段 + 几何 + 专业属性）：**生成新版本（当前版本 +1）**，写新快照与 `edit_logs(action=restore, summary.target_version)`。目标版本等于当前版本时幂等返回当前对象。
+**响应 200：** 恢复后的对象（新版本号）。**错误：** `NOT_FOUND`（对象或目标版本不存在）、`VALIDATION_ERROR`（快照非法）、`LOCK_HELD_BY_OTHER`。
 
 ### 8.8 编辑锁（在线协作）
 
-- `POST /api/v1/objects/{object_id}/lock` → **201：** `{ "lock_token": "lk_…", "expires_in": 300 }`
-- `PUT /api/v1/objects/{object_id}/lock`（心跳续期，携带 `lock_token`）→ **200**
-- `DELETE /api/v1/objects/{object_id}/lock`（携带 `lock_token`）→ **204**
-- 他人持锁时 `POST` 返回 **409 `LOCK_HELD_BY_OTHER`**，details 含持锁人昵称与剩余秒数。
-- 写接口可携带 `X-Lock-Token`（详细设计 5.3）。
+- `POST /api/v1/objects/{object_id}/lock` → **201：** `{ "lock_token": "lk_…", "expires_in": 300 }`（同一用户重复加锁返回原 token 并刷新租约）
+- `PUT /api/v1/objects/{object_id}/lock`（心跳续期，`X-Lock-Token` 头或请求体 `{ "lock_token" }`）→ **200：** `{ "expires_in": 300 }`
+- `DELETE /api/v1/objects/{object_id}/lock`（`X-Lock-Token` 头或请求体 `{ "lock_token" }`）→ **204**（锁已过期时幂等 204）
+- 他人持锁时 `POST` / 在线写接口（PATCH/DELETE/restore）返回 **409 `LOCK_HELD_BY_OTHER`**，details 含 `holder`（持锁人昵称）与 `remaining_seconds`；自己持锁写入必须携带匹配的 `X-Lock-Token`（缺失/不匹配同返回 409，details.reason=`lock_token_required`）。
+- 持锁人才能续期/释放，token 不匹配或锁已失效 → 409 `LOCK_HELD_BY_OTHER`；Redis 不可用 → 503 `RESOURCE_UNAVAILABLE`。
+- 写接口可携带 `X-Lock-Token`（详细设计 5.3）；离线同步不持锁。
 
 ### 8.9 离线同步
 
@@ -400,14 +412,22 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 ] }
 ```
 
+- `create`：`payload` 同 8.2 字段并**必须包含 `project_id`**；可选 `object_id`（客户端预生成 UUID，作为新对象 ID；已存在且可见时返回 conflict + server_object）。
+- `update`：`object_id` + `base_version`（充当 expected_version）+ `payload`（同 8.4 可变字段子集）。
+- `delete`：`object_id` + 可选 `base_version`（不匹配返回 conflict）。
+- 幂等：`client_op_id` Redis SETNX 24h 去重；已处理过的直接返回 `duplicate`（failed 操作会释放幂等键，允许修正后用同一 id 重试）。
+- 每条操作独立事务：校验/权限失败返回 `failed` + `error: {code, message}`，不影响同批其余操作。
+
 **200：**
 
 ```json
 { "results": [
-    { "client_op_id": "c-001", "status": "applied", "new_version": 5 },
+    { "client_op_id": "c-001", "status": "applied", "object_id": "0195…", "new_version": 5 },
     { "client_op_id": "c-002", "status": "conflict",
       "server_object": { …最新对象… } },
-    { "client_op_id": "c-003", "status": "duplicate" }
+    { "client_op_id": "c-003", "status": "duplicate" },
+    { "client_op_id": "c-004", "status": "failed",
+      "error": { "code": "GEOMETRY_INVALID", "message": "…" } }
 ] }
 ```
 

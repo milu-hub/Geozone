@@ -32,6 +32,29 @@ def geom_to_geojson(value: object | None) -> dict | None:
     return json.loads(json.dumps(mapping(geom)))
 
 
+def _validate_finite(coords: object) -> None:
+    """递归校验坐标均为有限数值（用于本地米制坐标，不做经纬度范围限制）。"""
+    if not isinstance(coords, (list, tuple)):
+        raise GeometryInvalid("geometry.coordinates 格式错误")
+    if not coords:
+        return
+    first = coords[0]
+    if isinstance(first, (int, float)) and not isinstance(first, bool):
+        if len(coords) < 2:
+            raise GeometryInvalid("坐标点至少包含 x 和 y")
+        x, y = coords[0], coords[1]
+        if not (
+            isinstance(x, (int, float))
+            and isinstance(y, (int, float))
+            and math.isfinite(float(x))
+            and math.isfinite(float(y))
+        ):
+            raise GeometryInvalid("坐标必须为有限数值")
+        return
+    for child in coords:
+        _validate_finite(child)
+
+
 def _validate_lng_lat(coords: object) -> None:
     """递归校验坐标：有限数值 + WGS84 范围。"""
     if not isinstance(coords, (list, tuple)):
@@ -140,6 +163,8 @@ def geojson_to_wkt(
             _validate_line(line)
     if srid == 4326:
         _validate_lng_lat(coords)
+    else:
+        _validate_finite(coords)
 
     try:
         geom = shape(data)

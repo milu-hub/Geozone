@@ -51,7 +51,7 @@ def create_app() -> FastAPI:
         allow_credentials=bool(origins) and "*" not in origins,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["X-Request-ID", "ETag"],
+        expose_headers=["X-Request-ID", "ETag", "X-Total-Count"],
     )
 
     register_exception_handlers(app)

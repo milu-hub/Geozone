@@ -18,6 +18,7 @@ from app.models.governance import EditLog, MapVersion, ObjectVersion
 from app.models.map import MapProject, MapTemplate
 from app.models.user import User
 from app.repositories.object import ObjectRepository
+from app.repositories.object_type import ObjectTypeRepository
 from app.repositories.permission import PermissionRepository
 from app.repositories.project import MapVersionRepository, ProjectRepository
 from app.repositories.versioning import EditLogRepository, ObjectVersionRepository
@@ -36,6 +37,10 @@ from app.schemas.project import (
 )
 from app.services.object_snapshot import apply_snapshot
 from app.services.permission import PermissionService
+from app.services.professional import (
+    PROFESSIONAL_MODELS,
+    restore_professional_snapshot,
+)
 from app.services.template import apply_template
 
 
@@ -324,8 +329,49 @@ class ProjectService:
                 )
                 continue
             try:
-                apply_snapshot(obj, snapshot.data)
+                with db.begin_nested():
+                    apply_snapshot(obj, snapshot.data)
+                    object_type = ObjectTypeRepository.get(
+                        db, obj.object_type_id, include_deleted=True
+                    )
+                    code = (
+                        object_type.code
+                        if object_type is not None
+                        and object_type.code in PROFESSIONAL_MODELS
+                        else None
+                    )
+                    if isinstance(snapshot.data, dict) and "professional" in snapshot.data:
+                        restore_professional_snapshot(
+                            db, obj, code, snapshot.data.get("professional")
+                        )
+                    new_version = current_version + 1
+                    obj.version = new_version
+                    data = snapshot.data if isinstance(snapshot.data, dict) else {}
+                    ObjectVersionRepository.add(
+                        db,
+                        ObjectVersion(
+                            object_id=object_id,
+                            version=new_version,
+                            data=data,
+                            created_by=user.id,
+                        ),
+                    )
+                    EditLogRepository.add(
+                        db,
+                        EditLog(
+                            object_id=object_id,
+                            user_id=user.id,
+                            action=EditAction.ROLLBACK.value,
+                            old_version=current_version,
+                            new_version=new_version,
+                            summary={
+                                "target_version": target_version,
+                                "map_version_no": version_no,
+                            },
+                        ),
+                    )
             except ValueError:
+                db.expire(obj)
                 conflicts.append(
                     RestoreConflict(
                         object_id=str(object_id),
@@ -336,29 +382,6 @@ class ProjectService:
                 )
                 continue
 
-            new_version = current_version + 1
-            obj.version = new_version
-            data = snapshot.data if isinstance(snapshot.data, dict) else {}
-            ObjectVersionRepository.add(
-                db,
-                ObjectVersion(
-                    object_id=object_id,
-                    version=new_version,
-                    data=data,
-                    created_by=user.id,
-                ),
-            )
-            EditLogRepository.add(
-                db,
-                EditLog(
-                    object_id=object_id,
-                    user_id=user.id,
-                    action=EditAction.ROLLBACK.value,
-                    old_version=current_version,
-                    new_version=new_version,
-                    summary={"target_version": target_version, "map_version_no": version_no},
-                ),
-            )
             restored += 1
 
         db.commit()

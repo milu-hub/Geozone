@@ -12,7 +12,8 @@ from app.models.enums import GranteeType, ResourceType
 from app.models.governance import Permission
 
 
-def _grantee_conditions(user_id: uuid.UUID, workspace_ids: list[uuid.UUID]) -> list:
+def grantee_conditions(user_id: uuid.UUID, workspace_ids: list[uuid.UUID]) -> list:
+    """匹配授权给该用户、其所属空间或 public 的 ACL 条件。"""
     conditions = [
         and_(
             Permission.grantee_type == GranteeType.USER.value,
@@ -30,7 +31,34 @@ def _grantee_conditions(user_id: uuid.UUID, workspace_ids: list[uuid.UUID]) -> l
     return conditions
 
 
+# 兼容旧内部命名
+_grantee_conditions = grantee_conditions
+
+
 class PermissionRepository:
+    @staticmethod
+    def levels_map(
+        db: Session,
+        resource_type: str,
+        resource_ids: list[uuid.UUID],
+        user_id: uuid.UUID,
+        workspace_ids: list[uuid.UUID],
+    ) -> dict[uuid.UUID, list[str]]:
+        """批量查询用户（或其空间/公开）对若干资源的显式 ACL 级别。"""
+        if not resource_ids:
+            return {}
+        rows = db.execute(
+            select(Permission.resource_id, Permission.level).where(
+                Permission.resource_type == resource_type,
+                Permission.resource_id.in_(resource_ids),
+                or_(*grantee_conditions(user_id, workspace_ids)),
+            )
+        ).all()
+        result: dict[uuid.UUID, list[str]] = defaultdict(list)
+        for resource_id, level in rows:
+            result[resource_id].append(level)
+        return result
+
     @staticmethod
     def project_levels_map(
         db: Session,
@@ -38,20 +66,9 @@ class PermissionRepository:
         user_id: uuid.UUID,
         workspace_ids: list[uuid.UUID],
     ) -> dict[uuid.UUID, list[str]]:
-        """批量查询用户（或其空间/公开）对若干项目的显式 ACL 级别。"""
-        if not project_ids:
-            return {}
-        rows = db.execute(
-            select(Permission.resource_id, Permission.level).where(
-                Permission.resource_type == ResourceType.PROJECT.value,
-                Permission.resource_id.in_(project_ids),
-                or_(*_grantee_conditions(user_id, workspace_ids)),
-            )
-        ).all()
-        result: dict[uuid.UUID, list[str]] = defaultdict(list)
-        for resource_id, level in rows:
-            result[resource_id].append(level)
-        return result
+        return PermissionRepository.levels_map(
+            db, ResourceType.PROJECT.value, project_ids, user_id, workspace_ids
+        )
 
     @staticmethod
     def project_ids_shared_with_user(
@@ -64,7 +81,7 @@ class PermissionRepository:
             select(Permission.resource_id)
             .where(
                 Permission.resource_type == ResourceType.PROJECT.value,
-                or_(*_grantee_conditions(user_id, workspace_ids)),
+                or_(*grantee_conditions(user_id, workspace_ids)),
             )
             .distinct()
         ).all()

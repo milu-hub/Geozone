@@ -4,9 +4,12 @@ from fastapi import APIRouter
 
 from app.api.auth import router as auth_router
 from app.api.layers import router as layers_router
+from app.api.object_locks import router as object_locks_router
 from app.api.object_types import router as object_types_router
+from app.api.objects import router as objects_router
 from app.api.projects import router as projects_router
 from app.api.regions import router as regions_router
+from app.api.sync import router as sync_router
 from app.api.system import version_router
 from app.api.templates import router as templates_router
 from app.api.users import router as users_router
@@ -22,6 +25,9 @@ api_router.include_router(regions_router)
 api_router.include_router(layers_router)
 api_router.include_router(object_types_router)
 api_router.include_router(templates_router)
+api_router.include_router(objects_router)
+api_router.include_router(object_locks_router)
+api_router.include_router(sync_router)
 
-# 后续步骤接入：objects / indoor / search /
-# navigation / favorites / attachments / importexport / permissions / contributions / threads
+# 后续步骤接入：indoor / search / navigation /
+# favorites / attachments / importexport / permissions / contributions / threads

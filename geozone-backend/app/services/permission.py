@@ -8,13 +8,22 @@ from __future__ import annotations
 
 import uuid
 
+from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import Forbidden, NotFound
-from app.models.enums import PermissionLevel, WorkspaceRole
-from app.models.map import MapProject
+from app.models.enums import (
+    ObjectStatus,
+    PermissionLevel,
+    ResourceType,
+    Visibility,
+    WorkspaceRole,
+)
+from app.models.governance import Permission
+from app.models.map import MapObject, MapProject
 from app.models.user import User, Workspace
-from app.repositories.permission import PermissionRepository
+from app.repositories.permission import PermissionRepository, grantee_conditions
+from app.repositories.project import ProjectRepository
 from app.repositories.workspace import WorkspaceRepository
 
 LEVEL_RANK: dict[str, int] = {
@@ -123,3 +132,82 @@ class PermissionService:
         if LEVEL_RANK[_role_to_level(role)] < LEVEL_RANK[level]:
             raise Forbidden("无权限执行此操作")
         return role
+
+    # ---- 对象权限（接口 8.x，详细设计 7.2 回溯链：object→layer/region→project→workspace）----
+
+    @staticmethod
+    def object_role(db: Session, obj: MapObject, user: User) -> str | None:
+        """对象有效角色：owner / 显式 ACL（对象/区域/图层）/ 项目权限 / public+published。"""
+        workspace_roles = PermissionService.user_workspace_roles(db, user.id)
+        levels: list[str] = []
+
+        if obj.owner_id == user.id:
+            levels.append(PermissionLevel.MANAGE.value)
+        if (
+            obj.visibility == Visibility.PUBLIC.value
+            and obj.status == ObjectStatus.PUBLISHED.value
+        ):
+            levels.append(PermissionLevel.VIEW.value)
+
+        project = ProjectRepository.get(db, obj.project_id)
+        if project is not None:
+            project_roles = PermissionService.project_roles(
+                db, [project], user.id, workspace_roles=workspace_roles
+            )
+            project_role = project_roles.get(project.id)
+            if project_role is not None:
+                levels.append(_role_to_level(project_role))
+
+        workspace_ids = list(workspace_roles)
+        levels.extend(
+            PermissionRepository.levels_map(
+                db, ResourceType.OBJECT.value, [obj.id], user.id, workspace_ids
+            ).get(obj.id, [])
+        )
+        if obj.region_id is not None:
+            levels.extend(
+                PermissionRepository.levels_map(
+                    db, ResourceType.REGION.value, [obj.region_id], user.id, workspace_ids
+                ).get(obj.region_id, [])
+            )
+        if obj.layer_id is not None:
+            levels.extend(
+                PermissionRepository.levels_map(
+                    db, ResourceType.LAYER.value, [obj.layer_id], user.id, workspace_ids
+                ).get(obj.layer_id, [])
+            )
+        return _best_role(levels)
+
+    @staticmethod
+    def require_object(
+        db: Session, obj: MapObject, user: User, level: str
+    ) -> str:
+        """要求对对象具备指定级别；返回有效角色，无权/级别不足 403。"""
+        role = PermissionService.object_role(db, obj, user)
+        if role is None:
+            raise Forbidden("无权访问该对象")
+        if LEVEL_RANK[_role_to_level(role)] < LEVEL_RANK[level]:
+            raise Forbidden("无权限执行此操作")
+        return role
+
+    @staticmethod
+    def accessible_object_condition(user_id: uuid.UUID, workspace_ids: list[uuid.UUID]):
+        """无项目权限时的对象可见条件：owner/显式 ACL（对象/区域/图层）/ public+published。"""
+        conditions = grantee_conditions(user_id, workspace_ids)
+
+        def granted(resource_type: str):
+            return select(Permission.resource_id).where(
+                Permission.resource_type == resource_type,
+                or_(*conditions),
+            )
+
+        return or_(
+            MapObject.owner_id == user_id,
+            and_(
+                MapObject.visibility == Visibility.PUBLIC.value,
+                MapObject.status == ObjectStatus.PUBLISHED.value,
+            ),
+            MapObject.id.in_(granted(ResourceType.OBJECT.value)),
+            MapObject.region_id.in_(granted(ResourceType.REGION.value)),
+            MapObject.layer_id.in_(granted(ResourceType.LAYER.value)),
+        )
