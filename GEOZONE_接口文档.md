@@ -250,14 +250,14 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 ### 7.1 GET /api/v1/projects/{project_id}/object-types（view）
 
-含平台模板（`project_id=null` 的系统类型单独端点 `GET /api/v1/object-types/platform`）。
+返回该项目自建对象类型（含字段定义）；平台预置系统类型走单独端点 `GET /api/v1/object-types/platform`（认证即可，不混入项目列表）。
 
-**item：**
+**200（数组）：**
 
 ```json
 {
-  "id": "0193…", "code": "farm_plot", "name": "农田",
-  "geometry_kind": "polygon", "is_system": false,
+  "id": "0193…", "project_id": "0192…", "code": "farm_plot", "name": "农田",
+  "icon": null, "geometry_kind": "polygon", "is_system": false,
   "attributes": [
     { "id": "0194…", "key": "crop", "label": "作物", "field_type": "text",
       "required": false, "searchable": false, "schema_version": 1,
@@ -268,23 +268,33 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 ### 7.2 POST /api/v1/projects/{project_id}/object-types（edit）
 
-请求：`{ "code", "name", "geometry_kind", "attributes": [ { "key", "label", "field_type", "required"?, "searchable"?, "options"? } ] }` → **201**。
+请求：`{ "code", "name", "icon"?, "geometry_kind", "attributes": [ { "key", "label", "field_type", "required"?, "searchable"?, "options"?, "default_value"? } ] }` → **201**：类型对象。
+约束：`code` 字母开头、`[A-Za-z0-9_]` ≤32；字段 `key` 小写字母开头、`[a-z0-9_]` ≤32 且类型内唯一；`searchable` 仅 `text/enum_single/enum_multi` 可开启；code 重复或校验失败 → `VALIDATION_ERROR`（422）。
 
 ### 7.3 PATCH /api/v1/object-types/{type_id}（edit）
 
-- 基本信息可直接修改；**attributes 仅允许追加或修改 label/options**，修改 key/field_type/required 必须 `bump_schema_version: true`（旧数据按历史版本解释，详细设计 3.3.2）。
+- 基本信息（`name` / `icon` / `geometry_kind`）可直接修改。
+- `attributes` 为增量操作：**带 `id` 修改已有字段，不带 `id` 追加新字段**（追加需 `key`/`label`/`field_type`）。
+- 已有字段仅 `label` / `options` 可直接修改；修改 `key`/`field_type`/`required`/`searchable`/`default_value` 属结构变更，必须 `bump_schema_version: true`（该字段 `schema_version` +1，旧数据按历史版本解释）；未带 `bump_schema_version` 的结构变更返回 422 `VALIDATION_ERROR`。
+- **200：** 更新后的完整类型对象；平台预置类型不可修改（403 `FORBIDDEN`）。
 
 ### 7.4 DELETE /api/v1/object-types/{type_id}（manage，无对象引用）→ 204
 
+**错误：** `VALIDATION_ERROR`（422，系统预置类型不可删 / 已被对象引用）；平台预置类型 403。软删后可用同一 `code` 重建（服务端复用已软删记录）。
+
 ### 7.5 GET /api/v1/templates — 可用模板列表（认证）
 
-查询：`?workspace_id=`。**200：** 平台模板 + 我的/团队模板 `[{ "id", "name", "workspace_id", "source_project_id", "created_at" }]`（概要 4.4 模板与复用）。
+查询：`?workspace_id=`。**200（数组）：** 平台模板 + 我的/团队模板 `[{ "id", "name", "workspace_id", "source_project_id", "created_at" }]`（概要 4.4 模板与复用）；指定 `workspace_id` 时仅返回平台模板 + 该空间模板（无权限 403、空间不存在 404）。
 
 ### 7.6 POST /api/v1/templates — 从项目保存模板（该项目的 edit 权限）
 
-请求：`{ "name", "workspace_id", "source_project_id" }` → **201**。服务端从事务内提取源项目的对象类型、字段定义、图层与样式快照为 payload（详细设计 map_templates）。
+请求：`{ "name", "workspace_id", "source_project_id" }` → **201**：模板对象（字段同 7.5）。需对源项目有 edit 权限且对目标 `workspace_id` 有 edit 权限；服务端提取源项目的对象类型、字段定义、图层与样式快照为 payload（详细设计 map_templates）。
 
 ### 7.7 DELETE /api/v1/templates/{template_id}（模板属主或 workspace owner）→ 204
+
+**错误：** `FORBIDDEN`（403，非模板属主且非所属空间 owner）。
+
+> 应用模板：创建项目时传 `template_id`（见 4.2），服务端将 payload 中的类型/字段/图层复制进新项目（与 7.6 提取格式一致）。
 
 > 应用模板：创建项目时传 `template_id`（见 4.2），服务端将 payload 中的类型/字段/图层复制进新项目。
 

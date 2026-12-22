@@ -105,6 +105,19 @@ class AccountFactory:
                 conn.execute(text("DELETE FROM workspaces WHERE owner_id = :uid"), {"uid": uid})
                 conn.execute(text("DELETE FROM users WHERE id = :uid"), {"uid": uid})
 
+            # 测试创建的平台预置对象类型（统一 tst_ 前缀，project_id IS NULL）
+            conn.execute(
+                text(
+                    "DELETE FROM attribute_definitions WHERE object_type_id IN "
+                    "(SELECT id FROM object_types WHERE project_id IS NULL AND code LIKE 'tst_%')"
+                )
+            )
+            conn.execute(
+                text(
+                    "DELETE FROM object_types WHERE project_id IS NULL AND code LIKE 'tst_%'"
+                )
+            )
+
         try:
             redis = get_redis_client()
             for key in list(redis.scan_iter("gz:dev:rate:*")):
