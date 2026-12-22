@@ -268,6 +268,32 @@ void main() {
       expect(planRemoved.baseMapPlacement, isNull);
       expect(indoor.baseMapImage, isNull);
 
+      // 自定义室内对象/区域（P1）：类型 + 面对象 + 编辑 + 删除
+      final zoneType = await indoor.createObjectType(
+        code: 'zone_live',
+        name: '联调区域',
+        geometryKind: 'polygon',
+      );
+      final zoneObj = await indoor.createCustomObject(
+        objectTypeId: zoneType.id,
+        name: '联调消防分区',
+        localGeometry: polygonGeometryFromRing(const [
+          LocalPoint(1, 1),
+          LocalPoint(9, 1),
+          LocalPoint(9, 6),
+          LocalPoint(1, 6),
+        ]),
+      );
+      expect(zoneObj.floorId, indoor.activeFloorId);
+      expect(indoor.customObjects.length, 1);
+      final zoneRenamed = await indoor.updateCustomObjectAttrs(
+        zoneObj,
+        name: '联调消防分区（改）',
+      );
+      expect(zoneRenamed.version, 2);
+      await indoor.deleteObject(indoor.customObjects.single);
+      expect(indoor.customObjects, isEmpty);
+
       final connector = await indoor.createConnector(
         name: '联调电梯',
         connectorType: 'elevator',

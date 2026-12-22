@@ -490,4 +490,112 @@ void main() {
     final removePlane = removeBody['plane_size'] as Map<String, dynamic>;
     expect(removePlane.containsKey('base_map'), isFalse);
   });
+
+  test('自定义室内对象/区域：类型创建→面/线绘制→属性/边界编辑→删除', () async {
+    final backend = FakeBackend();
+    final state = _buildState(backend);
+    addTearDown(state.dispose);
+
+    await state.loadBuildings();
+    await state.createBuilding(name: '自定义楼');
+    await state.createFloor(
+      name: '1F',
+      levelIndex: 1,
+      planeWidthM: 40,
+      planeHeightM: 30,
+    );
+
+    await state.loadProjectTypes();
+    expect(state.projectTypes.length, 2);
+
+    final zone = await state.createObjectType(
+      code: 'zone',
+      name: '区域',
+      geometryKind: 'polygon',
+    );
+    expect(zone.geometryKind, 'polygon');
+    expect(state.projectTypes.any((type) => type.id == zone.id), isTrue);
+
+    final area = await state.createCustomObject(
+      objectTypeId: zone.id,
+      name: '消防分区',
+      description: '东区消防分区',
+      localGeometry: polygonGeometryFromRing(const [
+        LocalPoint(2, 2),
+        LocalPoint(12, 2),
+        LocalPoint(12, 8),
+        LocalPoint(2, 8),
+      ]),
+    );
+    expect(area.floorId, state.activeFloorId);
+    expect(state.customObjects.length, 1);
+    expect(state.customObjects.single.name, '消防分区');
+    expect(area.localGeometry?['type'], 'Polygon');
+
+    final renamed = await state.updateCustomObjectAttrs(
+      state.customObjects.single,
+      name: '消防分区（改）',
+      description: '更新描述',
+    );
+    expect(renamed.name, '消防分区（改）');
+    expect(renamed.description, '更新描述');
+    expect(renamed.version, 2);
+
+    final moved = await state.updateCustomObjectGeometry(
+      state.customObjects.single,
+      polygonGeometryFromRing(const [
+        LocalPoint(4, 4),
+        LocalPoint(14, 4),
+        LocalPoint(14, 10),
+        LocalPoint(4, 10),
+      ]),
+    );
+    expect(moved.version, 3);
+    final ring = (moved.localGeometry?['coordinates'] as List).first as List;
+    expect(ring.length, 5);
+    expect(ring.first, ring.last);
+
+    // 线对象
+    final path = await state.createObjectType(
+      code: 'path',
+      name: '路径',
+      geometryKind: 'line',
+    );
+    final line = await state.createCustomObject(
+      objectTypeId: path.id,
+      name: '巡检路线',
+      localGeometry: lineStringGeometryFromPoints(const [
+        LocalPoint(0, 0),
+        LocalPoint(10, 10),
+      ]),
+    );
+    expect(state.customObjects.length, 2);
+    expect(line.localGeometry?['type'], 'LineString');
+
+    // 乐观锁冲突：用过期版本更新
+    await expectLater(
+      state.updateCustomObjectGeometry(
+        area,
+        polygonGeometryFromRing(const [
+          LocalPoint(1, 1),
+          LocalPoint(2, 1),
+          LocalPoint(2, 2),
+        ]),
+      ),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.code,
+          'code',
+          'OBJECT_VERSION_CONFLICT',
+        ),
+      ),
+    );
+
+    // 删除自定义对象
+    await state.deleteObject(
+      state.customObjects.firstWhere((object) => object.id == line.id),
+    );
+    expect(state.customObjects.length, 1);
+    expect(state.customObjects.single.name, '消防分区（改）');
+  });
 }

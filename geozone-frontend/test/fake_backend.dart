@@ -495,9 +495,10 @@ class FakeBackend {
           'parent_id': null,
           'name': body['name'],
           'description': body['description'] ?? '',
-          'geometry': body['geometry'],
-          'local_geometry': null,
-          'floor_id': null,
+          'geometry': body['floor_id'] != null ? null : body['geometry'],
+          'local_geometry':
+              body['floor_id'] != null ? body['local_geometry'] : null,
+          'floor_id': body['floor_id'],
           'tags': <Object>[],
           'style': <String, Object>{},
           'custom_attributes': body['custom_attributes'] ?? <String, Object>{},
@@ -1161,6 +1162,9 @@ class FakeBackend {
         }
         if (body['name'] != null) {
           obj['name'] = body['name'];
+        }
+        if (body.containsKey('description')) {
+          obj['description'] = body['description'] ?? '';
         }
         if (body['local_geometry'] != null) {
           obj['local_geometry'] = body['local_geometry'];

@@ -33,8 +33,9 @@
   - **锚定**：楼层条「锚定」→ 控制点对（≥2）或仿射 a~f → `PUT /floors/{id}/anchor` 返回任务 → 前端每 500ms 轮询 `/tasks/{id}` 至 `done/failed`（上限 60 次）→ 刷新楼层与对象并提示重算数量；
   - **连接器**：右侧「新建连接器」→ 类型（电梯/楼梯/扶梯/坡道）、勾选 ≥2 层、逐层填写 x/y 落点（默认平面中心）、方向/开放/无障碍/核验状态/访问限制 → 列表查询 `GET /buildings/{id}/connectors`，编辑/删除走 `PATCH /connectors/{id}` / `DELETE /objects/{id}`。
 - 坐标：画布仅操作楼层本地米制坐标（x 向东、y 向北）；WGS84 由后端按 `floors.anchor` 派生，前端不改写。
+- **自定义室内对象与区域（P1）**：工具栏「绘制点 / 线 / 区域」→ 选择或快速创建项目自定义对象类型（几何类型匹配）→ 点单击落点、线/面连续加点后「完成对象」→ 命名保存（走 `POST /projects/{id}/objects`，`floor_id + local_geometry`）；画布按类型绘制点/线/面（洋红），选中后编辑名称/描述、单环面/线顶点拖拽改边界、可删除；侧边栏「自定义对象」列表与详情。
 - **楼层底图与校准（P1）**：楼层条「楼层底图」按钮 → 选择 JPG/PNG/WebP 图片（≤20MB）→ 预签名直传并绑定楼层（`PATCH /floors/{id}`，写入 `plane_size.base_map`）→ 对话框内按预览调整底图宽（米，比例）、高（可锁定宽高比联动）、旋转（逆时针°）、中心 X/Y（米）→ 保存校准；支持更换底图与移除底图（保留平面尺寸）。底图按当前楼层加载并绘制在网格下方（半透明叠加，未加载时虚线占位）。
-- P1 暂未包含：自定义室内对象/区域绘制、MultiPolygon/带洞空间的顶点级编辑。
+- P1 暂未包含：MultiPolygon/带洞空间的顶点级编辑（自定义室内对象/区域绘制已支持）。
 
 ## 技术基线
 
@@ -90,7 +91,7 @@ flutter test
 flutter build web --release
 ```
 
-测试共 46 个通过 + 1 个默认跳过（`live_backend_test`）。
+测试共 48 个通过 + 1 个默认跳过（`live_backend_test`）。
 
 **对象存储 CORS**：底图经浏览器直传/直读 RustFS 预签名 URL，需要 S3 监听器返回 CORS 头。本地 compose 覆盖编排已默认 `RUSTFS_CORS_ALLOWED_ORIGINS=*`；生产需在 `.env` 配置前端来源（逗号分隔，如 `https://app.example.com`）。如果浏览器提示跨域，可在提交栏执行 `curl -s -o /dev/null -D - -H 'Origin: http://localhost:8080' <预签名下载 URL> | grep -i access-control` 检查。
 

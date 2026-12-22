@@ -7,6 +7,7 @@ import 'package:geozone_frontend/core/local_projection.dart';
 import 'package:geozone_frontend/models/indoor.dart';
 import 'package:geozone_frontend/models/json_utils.dart';
 import 'package:geozone_frontend/models/map_object.dart';
+import 'package:geozone_frontend/models/object_type.dart';
 
 /// 室内编辑器状态：建筑/楼层/锚定/空间/门/同层连接/跨层连接器的数据与接口编排。
 class IndoorEditorState extends ChangeNotifier {
@@ -31,6 +32,7 @@ class IndoorEditorState extends ChangeNotifier {
   List<MapObject> floorObjects = <MapObject>[];
   List<ConnectionInfo> connections = <ConnectionInfo>[];
   List<ConnectorInfo> connectors = <ConnectorInfo>[];
+  List<ObjectType> projectTypes = <ObjectType>[];
 
   // ---- 楼层参考底图（P1 上传校准）----
   ui.Image? baseMapImage;
@@ -54,8 +56,22 @@ class IndoorEditorState extends ChangeNotifier {
     return null;
   }
 
+  static const Set<String> _platformIndoorCodes = <String>{
+    'space',
+    'door',
+    'connector',
+    'building',
+    'building_entrance',
+  };
+
   List<MapObject> get spaces => floorObjects
       .where((object) => typeCodeOf(object.objectTypeId) == 'space')
+      .toList();
+
+  List<MapObject> get customObjects => floorObjects
+      .where(
+        (object) => !_platformIndoorCodes.contains(typeCodeOf(object.objectTypeId)),
+      )
       .toList();
 
   List<MapObject> get doors => floorObjects
@@ -299,6 +315,9 @@ class IndoorEditorState extends ChangeNotifier {
     building = detail;
     floors = detail.floors;
     connectors = loadedConnectors;
+    if (projectTypes.isEmpty) {
+      await loadProjectTypes();
+    }
 
     String? nextFloorId = preferredFloorId;
     if (nextFloorId == null &&
@@ -733,6 +752,135 @@ class IndoorEditorState extends ChangeNotifier {
       rethrow;
     }
     return _reloadAfterFloorMutation(floor);
+  }
+
+  // ---- 自定义室内对象与区域（P1，走 8.2 通用对象）----
+
+  Future<void> loadProjectTypes() async {
+    final data = await api.get('/api/v1/projects/$projectId/object-types');
+    projectTypes = data is List
+        ? data.map((item) => ObjectType.fromJson(asMap(item))).toList()
+        : <ObjectType>[];
+    notifyListeners();
+  }
+
+  Future<ObjectType> createObjectType({
+    required String code,
+    required String name,
+    required String geometryKind,
+  }) async {
+    final data = await api.post(
+      '/api/v1/projects/$projectId/object-types',
+      body: <String, dynamic>{
+        'code': code.trim(),
+        'name': name.trim(),
+        'geometry_kind': geometryKind,
+        'attributes': <Object>[],
+      },
+    );
+    final created = ObjectType.fromJson(asMap(data));
+    await loadProjectTypes();
+    return created;
+  }
+
+  ObjectType? objectTypeById(String typeId) {
+    for (final type in projectTypes) {
+      if (type.id == typeId) {
+        return type;
+      }
+    }
+    return null;
+  }
+
+  String? customTypeName(String objectTypeId) {
+    return objectTypeById(objectTypeId)?.name;
+  }
+
+  /// 几何类型（point/line/polygon），`any` 按面处理。
+  String geometryKindOf(String objectTypeId) {
+    final kind = objectTypeById(objectTypeId)?.geometryKind;
+    if (kind == 'point' || kind == 'line') {
+      return kind!;
+    }
+    return 'polygon';
+  }
+
+  Future<MapObject> createCustomObject({
+    required String objectTypeId,
+    required String name,
+    String? description,
+    required Map<String, dynamic> localGeometry,
+  }) async {
+    final floorId = activeFloorId;
+    if (floorId == null) {
+      throw const ApiException(
+        statusCode: 422,
+        code: 'VALIDATION_ERROR',
+        message: '请先选择楼层',
+      );
+    }
+    final body = <String, dynamic>{
+      'object_type_id': objectTypeId,
+      'name': name.trim(),
+      'floor_id': floorId,
+      'local_geometry': localGeometry,
+    };
+    if (description != null && description.trim().isNotEmpty) {
+      body['description'] = description.trim();
+    }
+    final data = await api.post(
+      '/api/v1/projects/$projectId/objects',
+      body: body,
+    );
+    final created = MapObject.fromJson(asMap(data));
+    await reloadFloor();
+    return _preferLoaded(created);
+  }
+
+  Future<MapObject> updateCustomObjectAttrs(
+    MapObject object, {
+    String? name,
+    String? description,
+  }) async {
+    final body = <String, dynamic>{'expected_version': object.version};
+    if (name != null) {
+      body['name'] = name.trim();
+    }
+    if (description != null) {
+      body['description'] = description.trim();
+    }
+    try {
+      final data = await api.patch('/api/v1/objects/${object.id}', body: body);
+      final updated = MapObject.fromJson(asMap(data));
+      await reloadFloor();
+      return _preferLoaded(updated);
+    } on ApiException catch (error) {
+      if (error.code == 'OBJECT_VERSION_CONFLICT') {
+        await reloadFloor();
+      }
+      rethrow;
+    }
+  }
+
+  Future<MapObject> updateCustomObjectGeometry(
+    MapObject object,
+    Map<String, dynamic> localGeometry,
+  ) async {
+    final body = <String, dynamic>{
+      'expected_version': object.version,
+      'local_geometry': localGeometry,
+    };
+    try {
+      final data = await api.patch('/api/v1/objects/${object.id}', body: body);
+      final updated = MapObject.fromJson(asMap(data));
+      await reloadFloor();
+      return _preferLoaded(updated);
+    } on ApiException catch (error) {
+      if (error.code == 'OBJECT_VERSION_CONFLICT') {
+        await reloadFloor();
+      }
+      rethrow;
+    }
   }
 
   // ---- 空间 ----

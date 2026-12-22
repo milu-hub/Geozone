@@ -223,6 +223,16 @@ Map<String, dynamic> pointGeometry(LocalPoint point) {
   };
 }
 
+/// 将顶点序列转为 GeoJSON LineString（楼层本地坐标）。
+Map<String, dynamic> lineStringGeometryFromPoints(List<LocalPoint> points) {
+  return <String, dynamic>{
+    'type': 'LineString',
+    'coordinates': [
+      for (final point in points) [point.x, point.y],
+    ],
+  };
+}
+
 /// 多边形几何的标签/连接线锚点（外包框中心）。
 LocalPoint? localGeometryAnchor(Map<String, dynamic>? geometry) {
   final bounds = LocalBounds.fromPoints(localPointsFromGeometry(geometry));

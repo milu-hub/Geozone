@@ -6,6 +6,7 @@ import 'package:geozone_frontend/core/local_projection.dart';
 import 'package:geozone_frontend/models/indoor.dart';
 import 'package:geozone_frontend/models/json_utils.dart';
 import 'package:geozone_frontend/models/map_object.dart';
+import 'package:geozone_frontend/models/object_type.dart';
 import 'package:geozone_frontend/state/indoor_editor_state.dart';
 
 Future<void> showBuildingDialog(
@@ -2304,6 +2305,438 @@ class _BaseMapDialogState extends State<_BaseMapDialog> {
             onPressed: _busy || !canEdit ? null : _save,
             child: const Text('保存校准'),
           ),
+      ],
+    );
+  }
+}
+
+// ---- 自定义室内对象/区域（P1，走 8.2 通用对象）----
+
+String _kindDefaultCode(String geometryKind) {
+  switch (geometryKind) {
+    case 'line':
+      return 'path';
+    case 'point':
+      return 'poi_indoor';
+    case 'polygon':
+    default:
+      return 'zone';
+  }
+}
+
+String _kindDefaultName(String geometryKind) {
+  switch (geometryKind) {
+    case 'line':
+      return '路径';
+    case 'point':
+      return '室内点';
+    case 'polygon':
+    default:
+      return '区域';
+  }
+}
+
+String _geometryKindLabel(String geometryKind) {
+  switch (geometryKind) {
+    case 'point':
+      return '点';
+    case 'line':
+      return '线';
+    case 'polygon':
+      return '面';
+    default:
+      return geometryKind;
+  }
+}
+
+/// 选择或快速创建用于绘制自定义对象/区域的对象类型。
+Future<ObjectType?> showIndoorCustomTypeDialog(
+  BuildContext context,
+  IndoorEditorState editor,
+  String geometryKind,
+) {
+  return showDialog<ObjectType>(
+    context: context,
+    builder: (_) =>
+        _IndoorCustomTypeDialog(editor: editor, geometryKind: geometryKind),
+  );
+}
+
+class _IndoorCustomTypeDialog extends StatefulWidget {
+  const _IndoorCustomTypeDialog({
+    required this.editor,
+    required this.geometryKind,
+  });
+
+  final IndoorEditorState editor;
+  final String geometryKind;
+
+  @override
+  State<_IndoorCustomTypeDialog> createState() => _IndoorCustomTypeDialogState();
+}
+
+class _IndoorCustomTypeDialogState extends State<_IndoorCustomTypeDialog> {
+  late final TextEditingController _code;
+  late final TextEditingController _name;
+  String? _typeId;
+  bool _creating = false;
+  bool _busy = false;
+  String? _error;
+
+  IndoorEditorState get _editor => widget.editor;
+
+  List<ObjectType> get _matching {
+    final kind = widget.geometryKind;
+    return _editor.projectTypes
+        .where(
+          (type) => type.geometryKind == kind || type.geometryKind == 'any',
+        )
+        .toList();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _code = TextEditingController(text: _kindDefaultCode(widget.geometryKind));
+    _name = TextEditingController(text: _kindDefaultName(widget.geometryKind));
+    final matching = _matching;
+    if (matching.isNotEmpty) {
+      _typeId = matching.first.id;
+    } else {
+      _creating = true;
+    }
+  }
+
+  @override
+  void dispose() {
+    _code.dispose();
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_creating) {
+      final code = _code.text.trim();
+      final name = _name.text.trim();
+      if (code.isEmpty || name.isEmpty) {
+        setState(() => _error = '请填写类型编码与名称');
+        return;
+      }
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+      try {
+        final created = await _editor.createObjectType(
+          code: code,
+          name: name,
+          geometryKind: widget.geometryKind,
+        );
+        if (mounted) {
+          Navigator.of(context).pop(created);
+        }
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _error = friendlyError(error);
+          });
+        }
+      }
+      return;
+    }
+    final typeId = _typeId;
+    if (typeId == null) {
+      setState(() => _error = '请选择对象类型');
+      return;
+    }
+    for (final type in _matching) {
+      if (type.id == typeId) {
+        Navigator.of(context).pop(type);
+        return;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final matching = _matching;
+    return AlertDialog(
+      title: Text('绘制${_geometryKindLabel(widget.geometryKind)} · 选择对象类型'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!_creating && matching.isNotEmpty) ...[
+                InputDecorator(
+                  decoration: const InputDecoration(labelText: '对象类型'),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      key: const Key('indoor_custom_type_dropdown'),
+                      value: _typeId,
+                      isExpanded: true,
+                      items: matching
+                          .map(
+                            (type) => DropdownMenuItem<String>(
+                              value: type.id,
+                              child: Text(
+                                '${type.name}（${_geometryKindLabel(type.geometryKind)}）',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) => setState(() => _typeId = value),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('indoor_custom_type_new_button'),
+                    onPressed: _busy
+                        ? null
+                        : () => setState(() {
+                            _creating = true;
+                            _code.text = _kindDefaultCode(widget.geometryKind);
+                            _name.text = _kindDefaultName(widget.geometryKind);
+                          }),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('新建类型'),
+                  ),
+                ),
+              ] else ...[
+                Text(
+                  '还没有可用的「${_geometryKindLabel(widget.geometryKind)}」类型，将先创建一个自定义对象类型。',
+                  style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('indoor_custom_type_code'),
+                        controller: _code,
+                        decoration: const InputDecoration(
+                          labelText: '类型编码',
+                          helperText: '字母开头，如 zone / path',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        key: const Key('indoor_custom_type_name'),
+                        controller: _name,
+                        decoration: const InputDecoration(labelText: '类型名称'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '几何类型：${_geometryKindLabel(widget.geometryKind)}',
+                  style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(_error!, style: TextStyle(color: scheme.error, fontSize: 12)),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('indoor_custom_type_cancel'),
+          onPressed: _busy ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('indoor_custom_type_submit'),
+          onPressed: _busy ? null : _submit,
+          child: const Text('确定'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 自定义室内对象/区域的新建与属性编辑（名称/描述）。
+Future<MapObject?> showCustomObjectDialog(
+  BuildContext context,
+  IndoorEditorState editor, {
+  required String objectTypeId,
+  MapObject? object,
+  Map<String, dynamic>? localGeometry,
+}) {
+  return showDialog<MapObject>(
+    context: context,
+    builder: (_) => _CustomObjectDialog(
+      editor: editor,
+      objectTypeId: objectTypeId,
+      object: object,
+      localGeometry: localGeometry,
+    ),
+  );
+}
+
+class _CustomObjectDialog extends StatefulWidget {
+  const _CustomObjectDialog({
+    required this.editor,
+    required this.objectTypeId,
+    this.object,
+    this.localGeometry,
+  });
+
+  final IndoorEditorState editor;
+  final String objectTypeId;
+  final MapObject? object;
+  final Map<String, dynamic>? localGeometry;
+
+  @override
+  State<_CustomObjectDialog> createState() => _CustomObjectDialogState();
+}
+
+class _CustomObjectDialogState extends State<_CustomObjectDialog> {
+  late final TextEditingController _name;
+  late final TextEditingController _description;
+  bool _busy = false;
+  String? _error;
+
+  bool get _isEdit => widget.object != null;
+
+  @override
+  void initState() {
+    super.initState();
+    final object = widget.object;
+    _name = TextEditingController(text: object?.name ?? '');
+    _description = TextEditingController(text: object?.description ?? '');
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _description.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    final name = _name.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = '请输入对象名称');
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      final object = widget.object;
+      if (object == null) {
+        final localGeometry = widget.localGeometry;
+        if (localGeometry == null) {
+          throw const ApiException(
+            statusCode: 422,
+            code: 'VALIDATION_ERROR',
+            message: '缺少对象几何',
+          );
+        }
+        final created = await widget.editor.createCustomObject(
+          objectTypeId: widget.objectTypeId,
+          name: name,
+          description: _description.text.trim(),
+          localGeometry: localGeometry,
+        );
+        if (mounted) {
+          Navigator.of(context).pop(created);
+        }
+      } else {
+        final updated = await widget.editor.updateCustomObjectAttrs(
+          object,
+          name: name,
+          description: _description.text.trim(),
+        );
+        if (mounted) {
+          Navigator.of(context).pop(updated);
+        }
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = friendlyError(error);
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final typeName = widget.editor.customTypeName(widget.objectTypeId) ?? '自定义对象';
+    return AlertDialog(
+      title: Text(_isEdit ? '编辑自定义对象' : '新建自定义对象'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                '对象类型：$typeName',
+                style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('custom_object_name_field'),
+                controller: _name,
+                autofocus: true,
+                maxLength: 128,
+                decoration: const InputDecoration(
+                  labelText: '名称',
+                  counterText: '',
+                ),
+              ),
+              const SizedBox(height: 12),
+              TextField(
+                key: const Key('custom_object_desc_field'),
+                controller: _description,
+                maxLines: 3,
+                decoration: const InputDecoration(labelText: '描述（可选）'),
+              ),
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(_error!, style: TextStyle(color: scheme.error, fontSize: 12)),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('custom_object_cancel'),
+          onPressed: _busy ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('custom_object_submit'),
+          onPressed: _busy ? null : _submit,
+          child: _busy
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : Text(_isEdit ? '保存' : '创建'),
+        ),
       ],
     );
   }

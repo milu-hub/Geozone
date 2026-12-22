@@ -281,6 +281,9 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
   String? _selectedDoorId;
   String? _selectedConnectorId;
   String? _connectFirstSpaceId;
+  String? _selectedCustomId;
+  String? _customKind;
+  String? _draftCustomTypeId;
   LocalPoint? _cursor;
 
   IndoorEditorState get editor => widget.editor;
@@ -324,6 +327,65 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
     return null;
   }
 
+  MapObject? get _selectedCustom {
+    final id = _selectedCustomId;
+    if (id == null) {
+      return null;
+    }
+    for (final object in editor.customObjects) {
+      if (object.id == id) {
+        return object;
+      }
+    }
+    return null;
+  }
+
+  /// 当前选中对象的可拖拽顶点环：空间（单环面）或自定义对象（单环面/线）。
+  List<LocalPoint>? get _editableRing {
+    if (_tool != IndoorCanvasTool.select) {
+      return null;
+    }
+    final custom = _selectedCustom;
+    if (custom != null) {
+      final kind = editor.geometryKindOf(custom.objectTypeId);
+      if (kind == 'polygon') {
+        final polygons = localPolygonsFromGeometry(custom.localGeometry);
+        if (polygons.length == 1 && polygons.first.length == 1) {
+          return openRing(polygons.first.first);
+        }
+        return null;
+      }
+      if (kind == 'line') {
+        final points = localPointsFromGeometry(custom.localGeometry).toList();
+        return points.length >= 2 ? points : null;
+      }
+      return null;
+    }
+    return _editableRingOf(_selectedSpace);
+  }
+
+  String _customGeometryLabel(String kind) {
+    switch (kind) {
+      case 'point':
+        return '点';
+      case 'line':
+        return '线';
+      default:
+        return '面';
+    }
+  }
+
+  IconData _customObjectIcon(String kind) {
+    switch (kind) {
+      case 'point':
+        return Icons.place_outlined;
+      case 'line':
+        return Icons.polyline_outlined;
+      default:
+        return Icons.select_all_outlined;
+    }
+  }
+
   MapObject? get _connectFirstSpace {
     final id = _connectFirstSpaceId;
     if (id == null) {
@@ -354,11 +416,37 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       _tool = tool;
       _draft = <LocalPoint>[];
       _connectFirstSpaceId = null;
+      _customKind = null;
+      _draftCustomTypeId = null;
       if (tool != IndoorCanvasTool.select) {
         _selectedSpaceId = null;
         _selectedDoorId = null;
         _selectedConnectorId = null;
+        _selectedCustomId = null;
       }
+    });
+  }
+
+  Future<void> _startCustomDraw(String kind) async {
+    final type = await showIndoorCustomTypeDialog(context, editor, kind);
+    if (!mounted || type == null) {
+      return;
+    }
+    final tool = switch (kind) {
+      'point' => IndoorCanvasTool.drawCustomPoint,
+      'line' => IndoorCanvasTool.drawCustomLine,
+      _ => IndoorCanvasTool.drawCustomArea,
+    };
+    setState(() {
+      _tool = tool;
+      _draft = <LocalPoint>[];
+      _customKind = kind;
+      _draftCustomTypeId = type.id;
+      _connectFirstSpaceId = null;
+      _selectedSpaceId = null;
+      _selectedDoorId = null;
+      _selectedConnectorId = null;
+      _selectedCustomId = null;
     });
   }
 
@@ -391,6 +479,7 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       _selectedSpaceId = space?.id;
       _selectedDoorId = null;
       _selectedConnectorId = null;
+      _selectedCustomId = null;
     });
   }
 
@@ -424,6 +513,7 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       _selectedDoorId = door?.id;
       _selectedSpaceId = null;
       _selectedConnectorId = null;
+      _selectedCustomId = null;
     });
   }
 
@@ -435,10 +525,55 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       _selectedConnectorId = connector?.id;
       _selectedSpaceId = null;
       _selectedDoorId = null;
+      _selectedCustomId = null;
+    });
+  }
+
+  void _onCanvasSelectCustom(MapObject? object) {
+    if (_tool != IndoorCanvasTool.select) {
+      return;
+    }
+    setState(() {
+      _selectedCustomId = object?.id;
+      _selectedSpaceId = null;
+      _selectedDoorId = null;
+      _selectedConnectorId = null;
     });
   }
 
   Future<void> _onCanvasTap(LocalPoint local) async {
+    if (_tool == IndoorCanvasTool.drawCustomPoint) {
+      final typeId = _draftCustomTypeId;
+      if (typeId == null) {
+        return;
+      }
+      final created = await showCustomObjectDialog(
+        context,
+        editor,
+        objectTypeId: typeId,
+        localGeometry: pointGeometry(local),
+      );
+      if (!mounted || created == null) {
+        return;
+      }
+      setState(() {
+        _tool = IndoorCanvasTool.select;
+        _draft = <LocalPoint>[];
+        _customKind = null;
+        _draftCustomTypeId = null;
+        _selectedCustomId = created.id;
+        _selectedSpaceId = null;
+        _selectedDoorId = null;
+        _selectedConnectorId = null;
+      });
+      showSnack(context, '已创建自定义对象「${created.name}」');
+      return;
+    }
+    if (_tool == IndoorCanvasTool.drawCustomLine ||
+        _tool == IndoorCanvasTool.drawCustomArea) {
+      setState(() => _draft = <LocalPoint>[..._draft, local]);
+      return;
+    }
     if (_tool == IndoorCanvasTool.drawSpace) {
       setState(() => _draft = <LocalPoint>[..._draft, local]);
       return;
@@ -481,7 +616,58 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
     showSnack(context, '已创建空间「${created.name}」');
   }
 
+  Future<void> _finishCustomDrawing() async {
+    final typeId = _draftCustomTypeId;
+    final kind = _customKind;
+    if (typeId == null || kind == null) {
+      return;
+    }
+    final minPoints = kind == 'line' ? 2 : 3;
+    if (_draft.length < minPoints) {
+      return;
+    }
+    final Map<String, dynamic> geometry = kind == 'line'
+        ? lineStringGeometryFromPoints(List<LocalPoint>.of(_draft))
+        : polygonGeometryFromRing(List<LocalPoint>.of(_draft));
+    final created = await showCustomObjectDialog(
+      context,
+      editor,
+      objectTypeId: typeId,
+      localGeometry: geometry,
+    );
+    if (!mounted || created == null) {
+      return;
+    }
+    setState(() {
+      _tool = IndoorCanvasTool.select;
+      _draft = <LocalPoint>[];
+      _customKind = null;
+      _draftCustomTypeId = null;
+      _selectedCustomId = created.id;
+      _selectedSpaceId = null;
+      _selectedDoorId = null;
+      _selectedConnectorId = null;
+    });
+    showSnack(context, '已创建自定义对象「${created.name}」');
+  }
+
   Future<void> _handleRingEdited(List<LocalPoint> ring) async {
+    final custom = _selectedCustom;
+    if (custom != null) {
+      final kind = editor.geometryKindOf(custom.objectTypeId);
+      final geometry = kind == 'line'
+          ? lineStringGeometryFromPoints(List<LocalPoint>.of(ring))
+          : polygonGeometryFromRing(List<LocalPoint>.of(ring));
+      try {
+        await editor.updateCustomObjectGeometry(custom, geometry);
+        if (mounted) {
+          showSnack(context, '已更新自定义对象边界');
+        }
+      } catch (error) {
+        await _showError(error);
+      }
+      return;
+    }
     final space = _selectedSpace;
     if (space == null) {
       return;
@@ -490,6 +676,45 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       await editor.updateSpace(space, ring: ring);
       if (mounted) {
         showSnack(context, '已更新空间边界');
+      }
+    } catch (error) {
+      await _showError(error);
+    }
+  }
+
+  Future<void> _editCustom(MapObject object) async {
+    final updated = await showCustomObjectDialog(
+      context,
+      editor,
+      objectTypeId: object.objectTypeId,
+      object: object,
+    );
+    if (updated != null && mounted) {
+      showSnack(context, '已保存自定义对象属性');
+    }
+  }
+
+  Future<void> _deleteCustom(MapObject object) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: '删除自定义对象',
+      message: '确认删除自定义对象「${object.name}」？',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
+    try {
+      await editor.deleteObject(object);
+      if (mounted) {
+        setState(() {
+          _selectedCustomId = null;
+          _selectedSpaceId = null;
+          _selectedDoorId = null;
+          _selectedConnectorId = null;
+        });
+        showSnack(context, '自定义对象已删除');
       }
     } catch (error) {
       await _showError(error);
@@ -866,6 +1091,17 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       );
     }
 
+    Widget customChip(String key, String kind, IconData icon, String label) {
+      final selected = _customKind == kind;
+      return ChoiceChip(
+        key: Key(key),
+        selected: selected,
+        avatar: Icon(icon, size: 16),
+        label: Text(label),
+        onSelected: (_) => _startCustomDraw(kind),
+      );
+    }
+
     final extras = <Widget>[];
     if (_tool == IndoorCanvasTool.drawSpace) {
       extras.addAll([
@@ -920,6 +1156,45 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
           child: const Text('取消'),
         ),
       ]);
+    } else if (_tool == IndoorCanvasTool.drawCustomPoint) {
+      extras.addAll([
+        Text(
+          '点击画布放置自定义点的位置',
+          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+        ),
+        TextButton(
+          onPressed: () => _setTool(IndoorCanvasTool.select),
+          child: const Text('取消'),
+        ),
+      ]);
+    } else if (_tool == IndoorCanvasTool.drawCustomLine ||
+        _tool == IndoorCanvasTool.drawCustomArea) {
+      final minPoints = _tool == IndoorCanvasTool.drawCustomLine ? 2 : 3;
+      extras.addAll([
+        Text(
+          '顶点 ${_draft.length}（≥$minPoints 可完成）',
+          style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+        ),
+        OutlinedButton(
+          key: const Key('custom_undo_draft_button'),
+          onPressed: _draft.isEmpty
+              ? null
+              : () => setState(() {
+                  _draft = _draft.sublist(0, _draft.length - 1);
+                }),
+          child: const Text('撤销上一点'),
+        ),
+        FilledButton(
+          key: const Key('custom_finish_drawing_button'),
+          onPressed: _draft.length >= minPoints ? _finishCustomDrawing : null,
+          child: const Text('完成对象'),
+        ),
+        TextButton(
+          key: const Key('custom_cancel_draft_button'),
+          onPressed: () => _setTool(IndoorCanvasTool.select),
+          child: const Text('取消'),
+        ),
+      ]);
     } else {
       extras.add(
         Text(
@@ -940,6 +1215,9 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
         toolChip('tool_space', IndoorCanvasTool.drawSpace, Icons.pentagon_outlined, '绘制空间'),
         toolChip('tool_door', IndoorCanvasTool.placeDoor, Icons.door_front_door_outlined, '放置门'),
         toolChip('tool_connect', IndoorCanvasTool.connectSpace, Icons.link, '连接空间'),
+        customChip('tool_custom_point', 'point', Icons.place_outlined, '绘制点'),
+        customChip('tool_custom_line', 'line', Icons.polyline_outlined, '绘制线'),
+        customChip('tool_custom_area', 'polygon', Icons.select_all_outlined, '绘制区域'),
         const SizedBox(width: 4),
         ...extras,
       ],
@@ -948,7 +1226,7 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
 
   Widget _buildCanvas(BuildContext context, FloorInfo floor) {
     final selectedSpace = _selectedSpace;
-    final editableRing = _editableRingOf(selectedSpace);
+    final editableRing = _editableRing;
     return Card(
       clipBehavior: Clip.antiAlias,
       child: Stack(
@@ -963,6 +1241,9 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
               connectors: editor.connectors,
               baseMapPlacement: editor.activeBaseMapPlacement,
               baseMapImage: editor.baseMapImage,
+              customObjects: editor.customObjects,
+              selectedCustomId: _selectedCustomId,
+              onSelectCustom: _onCanvasSelectCustom,
               tool: _tool,
               selectedSpaceId: selectedSpace?.id,
               selectedDoorId: _selectedDoor?.id,
@@ -1022,6 +1303,8 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
     final doors = editor.doors;
     final connections = editor.connections;
     final connectors = editor.connectors;
+    final customObjects = editor.customObjects;
+    final selectedCustom = _selectedCustom;
     final children = <Widget>[];
 
     if (selectedSpace != null) {
@@ -1191,6 +1474,64 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
       ]);
     }
 
+    if (selectedCustom != null) {
+      final kind = editor.geometryKindOf(selectedCustom.objectTypeId);
+      children.addAll([
+        _panelTitle(context, '自定义对象详情', trailing: IconButton(
+          tooltip: '关闭详情',
+          visualDensity: VisualDensity.compact,
+          icon: const Icon(Icons.close, size: 18),
+          onPressed: () => setState(() => _selectedCustomId = null),
+        )),
+        Padding(
+          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                selectedCustom.name,
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '类型：${editor.customTypeName(selectedCustom.objectTypeId) ?? '自定义'}'
+                ' · ${_customGeometryLabel(kind)} · v${selectedCustom.version}',
+                style: const TextStyle(fontSize: 12),
+              ),
+              if (kind != 'point') ...[
+                const SizedBox(height: 2),
+                Text(
+                  '拖动顶点可调整边界',
+                  style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
+                ),
+              ],
+              const SizedBox(height: 8),
+              Row(
+                children: [
+                  OutlinedButton.icon(
+                    key: const Key('edit_custom_button'),
+                    onPressed: () => _editCustom(selectedCustom),
+                    icon: const Icon(Icons.edit_outlined, size: 16),
+                    label: const Text('编辑'),
+                  ),
+                  const SizedBox(width: 8),
+                  OutlinedButton.icon(
+                    key: const Key('delete_custom_button'),
+                    onPressed: () => _deleteCustom(selectedCustom),
+                    icon: const Icon(Icons.delete_outline, size: 16),
+                    label: const Text('删除'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const Divider(height: 1),
+      ]);
+    }
+
     children.addAll([
       _panelTitle(context, '空间', count: spaces.length),
       if (spaces.isEmpty)
@@ -1246,6 +1587,33 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
               style: const TextStyle(fontSize: 11),
             ),
             onTap: () => _onCanvasSelectDoor(door),
+          ),
+      _panelTitle(context, '自定义对象', count: customObjects.length),
+      if (customObjects.isEmpty)
+        _emptyRow('暂无自定义对象，选择「绘制点 / 线 / 区域」后在画布上绘制')
+      else
+        for (final object in customObjects)
+          ListTile(
+            key: Key('custom_tile_${object.id}'),
+            dense: true,
+            visualDensity: VisualDensity.compact,
+            leading: Icon(
+              _customObjectIcon(editor.geometryKindOf(object.objectTypeId)),
+              size: 18,
+              color: object.id == _selectedCustomId
+                  ? const Color(0xFFFF8F00)
+                  : const Color(0xFFC2185B),
+            ),
+            title: Text(object.name, overflow: TextOverflow.ellipsis),
+            subtitle: Text(
+              '${editor.customTypeName(object.objectTypeId) ?? '自定义'}'
+              ' · ${_customGeometryLabel(editor.geometryKindOf(object.objectTypeId))}'
+              ' · v${object.version}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 11),
+            ),
+            onTap: () => _onCanvasSelectCustom(object),
           ),
       _panelTitle(context, '同层连接', count: connections.length),
       if (connections.isEmpty)

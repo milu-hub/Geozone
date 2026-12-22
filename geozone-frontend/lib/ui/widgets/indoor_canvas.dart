@@ -10,7 +10,15 @@ import 'package:geozone_frontend/core/local_projection.dart';
 import 'package:geozone_frontend/models/indoor.dart';
 import 'package:geozone_frontend/models/map_object.dart';
 
-enum IndoorCanvasTool { select, drawSpace, placeDoor, connectSpace }
+enum IndoorCanvasTool {
+  select,
+  drawSpace,
+  placeDoor,
+  connectSpace,
+  drawCustomPoint,
+  drawCustomLine,
+  drawCustomArea,
+}
 
 /// 室内二维画布（楼层本地米制坐标）：网格/比例尺、空间/门/连接/连接器、草稿绘制、
 /// 选中命中、顶点拖拽；支持拖拽平移与滚轮/双指缩放。
@@ -24,6 +32,9 @@ class IndoorCanvas extends StatefulWidget {
     required this.connectors,
     this.baseMapPlacement,
     this.baseMapImage,
+    this.customObjects = const <MapObject>[],
+    this.selectedCustomId,
+    this.onSelectCustom,
     required this.tool,
     this.selectedSpaceId,
     this.selectedDoorId,
@@ -45,6 +56,9 @@ class IndoorCanvas extends StatefulWidget {
   final List<ConnectorInfo> connectors;
   final BaseMapPlacement? baseMapPlacement;
   final ui.Image? baseMapImage;
+  final List<MapObject> customObjects;
+  final String? selectedCustomId;
+  final ValueChanged<MapObject?>? onSelectCustom;
   final IndoorCanvasTool tool;
   final String? selectedSpaceId;
   final String? selectedDoorId;
@@ -102,6 +116,9 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
     final placement = widget.baseMapPlacement;
     if (placement != null) {
       points.addAll(placement.corners());
+    }
+    for (final object in widget.customObjects) {
+      points.addAll(localPointsFromGeometry(object.localGeometry));
     }
     for (final space in widget.spaces) {
       points.addAll(localPointsFromGeometry(space.localGeometry));
@@ -176,6 +193,78 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
     return null;
   }
 
+  MapObject? _hitCustom(Offset screen, LocalProjection projection) {
+    for (final object in widget.customObjects.reversed) {
+      final geometry = object.localGeometry;
+      if (geometry == null) {
+        continue;
+      }
+      final type = geometry['type'];
+      if (type == 'Point') {
+        final point = localPointFromGeometry(geometry);
+        if (point != null &&
+            (_localToScreen(point, projection) - screen).distance <= 14) {
+          return object;
+        }
+        continue;
+      }
+      if (type == 'LineString' || type == 'MultiLineString') {
+        final points = localPointsFromGeometry(geometry).toList();
+        if (_distanceToPolyline(screen, points, projection) <= 10) {
+          return object;
+        }
+        continue;
+      }
+      final polygons = localPolygonsFromGeometry(geometry);
+      for (final rings in polygons) {
+        final screenRings = rings
+            .map(
+              (ring) => ring
+                  .map((point) => _localToScreen(point, projection))
+                  .toList(),
+            )
+            .toList();
+        if (pointInPolygon(screen, screenRings) ||
+            distanceToRings(screen, screenRings) <= 8) {
+          return object;
+        }
+      }
+    }
+    return null;
+  }
+
+  double _distanceToPolyline(
+    Offset screen,
+    List<LocalPoint> points,
+    LocalProjection projection,
+  ) {
+    var best = double.infinity;
+    for (var i = 0; i + 1 < points.length; i++) {
+      final a = _localToScreen(points[i], projection);
+      final b = _localToScreen(points[i + 1], projection);
+      best = math.min(best, _distanceToSegment(screen, a, b));
+    }
+    if (points.isNotEmpty) {
+      best = math.min(
+        best,
+        (_localToScreen(points.first, projection) - screen).distance,
+      );
+    }
+    return best;
+  }
+
+  double _distanceToSegment(Offset point, Offset a, Offset b) {
+    final ab = b - a;
+    final lengthSq = ab.dx * ab.dx + ab.dy * ab.dy;
+    if (lengthSq == 0) {
+      return (point - a).distance;
+    }
+    var t = ((point.dx - a.dx) * ab.dx + (point.dy - a.dy) * ab.dy) / lengthSq;
+    t = t.clamp(0.0, 1.0);
+    final proj = Offset(a.dx + ab.dx * t, a.dy + ab.dy * t);
+    return (point - proj).distance;
+  }
+
   ConnectorInfo? _hitConnector(Offset screen, LocalProjection projection) {
     final floor = widget.floor;
     if (floor == null) {
@@ -196,7 +285,10 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
 
   void _handleTap(Offset screen, LocalProjection projection) {
     if (widget.tool == IndoorCanvasTool.drawSpace ||
-        widget.tool == IndoorCanvasTool.placeDoor) {
+        widget.tool == IndoorCanvasTool.placeDoor ||
+        widget.tool == IndoorCanvasTool.drawCustomPoint ||
+        widget.tool == IndoorCanvasTool.drawCustomLine ||
+        widget.tool == IndoorCanvasTool.drawCustomArea) {
       widget.onCanvasTap?.call(_toLocal(screen, projection));
       return;
     }
@@ -208,6 +300,11 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
     final connector = _hitConnector(screen, projection);
     if (connector != null) {
       widget.onSelectConnector?.call(connector);
+      return;
+    }
+    final custom = _hitCustom(screen, projection);
+    if (custom != null) {
+      widget.onSelectCustom?.call(custom);
       return;
     }
     final space = _hitSpace(screen, projection);
@@ -354,6 +451,8 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
                     connectors: widget.connectors,
                     baseMapPlacement: widget.baseMapPlacement,
                     baseMapImage: widget.baseMapImage,
+                    customObjects: widget.customObjects,
+                    selectedCustomId: widget.selectedCustomId,
                     selectedSpaceId: widget.selectedSpaceId,
                     selectedDoorId: widget.selectedDoorId,
                     selectedConnectorId: widget.selectedConnectorId,
@@ -385,6 +484,8 @@ class _IndoorPainter extends CustomPainter {
     required this.connectors,
     required this.baseMapPlacement,
     required this.baseMapImage,
+    required this.customObjects,
+    required this.selectedCustomId,
     required this.selectedSpaceId,
     required this.selectedDoorId,
     required this.selectedConnectorId,
@@ -405,6 +506,8 @@ class _IndoorPainter extends CustomPainter {
   final List<ConnectorInfo> connectors;
   final BaseMapPlacement? baseMapPlacement;
   final ui.Image? baseMapImage;
+  final List<MapObject> customObjects;
+  final String? selectedCustomId;
   final String? selectedSpaceId;
   final String? selectedDoorId;
   final String? selectedConnectorId;
@@ -437,6 +540,7 @@ class _IndoorPainter extends CustomPainter {
     _paintPlaneBorder(canvas);
     _paintConnections(canvas);
     _paintSpaces(canvas);
+    _paintCustomObjects(canvas);
     _paintDoors(canvas);
     _paintConnectors(canvas);
     _paintPreviewRing(canvas);
@@ -674,6 +778,105 @@ class _IndoorPainter extends CustomPainter {
               ? const Color(0xFFFFE0B2)
               : scheme.surface.withValues(alpha: 0.88),
           bold: selected,
+        );
+      }
+    }
+  }
+
+  static const Color _customColor = Color(0xFFC2185B);
+
+  void _paintCustomObjects(Canvas canvas) {
+    final showLabels = customObjects.length <= 60;
+    for (final object in customObjects) {
+      final selected = object.id == selectedCustomId;
+      final color = _customColor;
+      final geometry = object.localGeometry;
+      if (geometry == null) {
+        continue;
+      }
+      final type = geometry['type'];
+      if (type == 'Point') {
+        final point = localPointFromGeometry(geometry);
+        if (point == null) {
+          continue;
+        }
+        final center = _screen(point);
+        final radius = selected ? 8.5 : 6.0;
+        canvas.drawCircle(
+          center,
+          radius + 2,
+          Paint()..color = selected ? _selectedColor : Colors.white,
+        );
+        canvas.drawCircle(center, radius, Paint()..color = color);
+        canvas.drawCircle(center, radius * 0.38, Paint()..color = Colors.white);
+        if (selected || showLabels) {
+          _paintLabel(
+            canvas,
+            object.name,
+            center.translate(0, 18),
+            textColor: scheme.onSurface,
+            background: scheme.surface.withValues(alpha: 0.85),
+            fontSize: 10,
+          );
+        }
+        continue;
+      }
+      if (type == 'LineString' || type == 'MultiLineString') {
+        final points = localPointsFromGeometry(geometry).toList();
+        if (points.length < 2) {
+          continue;
+        }
+        final screenPoints = points.map(_screen).toList();
+        final path = Path()..moveTo(screenPoints.first.dx, screenPoints.first.dy);
+        for (var i = 1; i < screenPoints.length; i++) {
+          path.lineTo(screenPoints[i].dx, screenPoints[i].dy);
+        }
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = selected ? _selectedColor : color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = selected ? 3.5 : 2.5
+            ..strokeCap = StrokeCap.round,
+        );
+        final anchor = localGeometryAnchor(geometry);
+        if (anchor != null && (showLabels || selected)) {
+          _paintLabel(
+            canvas,
+            object.name,
+            _screen(anchor),
+            textColor: scheme.onSurface,
+            background: scheme.surface.withValues(alpha: 0.86),
+            fontSize: 10,
+          );
+        }
+        continue;
+      }
+      final polygons = localPolygonsFromGeometry(geometry);
+      for (final rings in polygons) {
+        final screenRings = rings.map(_screenRing).toList();
+        final path = _ringsPath(screenRings);
+        canvas.drawPath(
+          path,
+          Paint()..color = color.withValues(alpha: selected ? 0.3 : 0.14),
+        );
+        canvas.drawPath(
+          path,
+          Paint()
+            ..color = selected ? _selectedColor : color
+            ..style = PaintingStyle.stroke
+            ..strokeWidth = selected ? 3.5 : 2,
+        );
+      }
+      final anchor = localGeometryAnchor(geometry);
+      if (anchor != null && (showLabels || selected)) {
+        _paintLabel(
+          canvas,
+          object.name,
+          _screen(anchor),
+          textColor: scheme.onSurface,
+          background: scheme.surface.withValues(alpha: 0.86),
+          fontSize: 10,
         );
       }
     }
@@ -963,6 +1166,8 @@ class _IndoorPainter extends CustomPainter {
         oldDelegate.connectors != connectors ||
         oldDelegate.baseMapPlacement != baseMapPlacement ||
         oldDelegate.baseMapImage != baseMapImage ||
+        oldDelegate.customObjects != customObjects ||
+        oldDelegate.selectedCustomId != selectedCustomId ||
         oldDelegate.selectedSpaceId != selectedSpaceId ||
         oldDelegate.selectedDoorId != selectedDoorId ||
         oldDelegate.selectedConnectorId != selectedConnectorId ||

@@ -991,3 +991,80 @@ def test_floor_plane_size_base_map_calibration(accounts):
             },
         )
         assert resp.status_code == 422, (bad, resp.text)
+
+
+def test_custom_indoor_object_via_generic_objects(accounts):
+    """8.2 通用接口创建自定义室内对象/区域：floor_id + local_geometry、派生 geom 与守卫。"""
+    _, headers, pid = _setup_project(accounts, "ci")
+    client = accounts.client
+    bid = _create_building(client, headers, pid)["id"]
+    floor = _create_floor(client, headers, bid, name="1F", level=1, anchor=ANCHOR_AFFINE_A)
+
+    type_resp = client.post(
+        f"/api/v1/projects/{pid}/object-types",
+        headers=headers,
+        json={"code": "fire_zone", "name": "消防分区", "geometry_kind": "polygon", "attributes": []},
+    )
+    assert type_resp.status_code == 201, type_resp.text
+    type_id = type_resp.json()["id"]
+
+    local_geom = {
+        "type": "Polygon",
+        "coordinates": [[[0, 0], [10, 0], [10, 8], [0, 8], [0, 0]]],
+    }
+    created = client.post(
+        f"/api/v1/projects/{pid}/objects",
+        headers=headers,
+        json={
+            "object_type_id": type_id,
+            "name": "东区消防分区",
+            "floor_id": floor["id"],
+            "local_geometry": local_geom,
+        },
+    )
+    assert created.status_code == 201, created.text
+    obj = created.json()
+    assert obj["floor_id"] == floor["id"]
+    assert obj["geometry"] is None
+    assert obj["local_geometry"]["type"] == "Polygon"
+    assert obj["professional"] is None
+    assert obj["version"] == 1
+
+    # 派生 geom 参与 bbox 查询（anchor a=e=0.001, c=121.4, f=31.2）
+    box = "121.4,31.2,121.41,31.21"
+    listed = client.get(
+        f"/api/v1/projects/{pid}/objects",
+        headers=headers,
+        params={"bbox": box, "floor_id": floor["id"]},
+    )
+    assert listed.status_code == 200
+    assert any(item["id"] == obj["id"] for item in listed.json()["items"])
+
+    moved = client.patch(
+        f"/api/v1/objects/{obj['id']}",
+        headers=headers,
+        json={
+            "expected_version": 1,
+            "local_geometry": {
+                "type": "Polygon",
+                "coordinates": [[[0, 0], [12, 0], [12, 9], [0, 9], [0, 0]]],
+            },
+        },
+    )
+    assert moved.status_code == 200, moved.text
+    assert moved.json()["version"] == 2
+
+    bad = client.post(
+        f"/api/v1/projects/{pid}/objects",
+        headers=headers,
+        json={
+            "object_type_id": type_id,
+            "name": "点",
+            "floor_id": floor["id"],
+            "local_geometry": {"type": "Point", "coordinates": [1, 1]},
+        },
+    )
+    assert bad.status_code == 422
+    assert bad.json()["code"] == "GEOMETRY_INVALID"
+
+    assert client.delete(f"/api/v1/objects/{obj['id']}", headers=headers).status_code == 204

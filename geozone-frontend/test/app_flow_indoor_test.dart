@@ -8,6 +8,7 @@ import 'package:geozone_frontend/app.dart';
 import 'package:geozone_frontend/core/api_client.dart';
 import 'package:geozone_frontend/core/token_store.dart';
 import 'package:geozone_frontend/state/app_state.dart';
+import 'package:geozone_frontend/ui/widgets/indoor_canvas.dart';
 import 'package:geozone_frontend/ui/widgets/map_canvas.dart';
 
 import 'fake_backend.dart';
@@ -250,5 +251,95 @@ void main() {
     await tester.tap(find.byTooltip('返回地图'));
     await tester.pumpAndSettle();
     expect(find.byType(MapCanvas), findsOneWidget);
+  });
+
+  testWidgets('自定义室内对象与区域：点/线/面绘制', (tester) async {
+    final backend = FakeBackend();
+    await _pumpApp(tester, backend);
+
+    await tester.tap(find.byKey(const Key('open_indoor_button')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('new_building_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('building_name_field')),
+      '自定义楼',
+    );
+    await tester.tap(find.byKey(const Key('building_create_submit')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('new_floor_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('floor_name_field')), '1F');
+    await tester.tap(find.byKey(const Key('floor_submit')));
+    await tester.pumpAndSettle();
+
+    IndoorCanvas canvas() =>
+        tester.widget<IndoorCanvas>(find.byKey(const Key('indoor_canvas')));
+    Rect canvasRect() => tester.getRect(find.byKey(const Key('indoor_canvas')));
+
+    // 绘制面（已有 polygon 类型 t1）
+    await tester.tap(find.byKey(const Key('tool_custom_area')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('indoor_custom_type_dropdown')), findsOneWidget);
+    await tester.tap(find.byKey(const Key('indoor_custom_type_submit')));
+    await tester.pumpAndSettle();
+    var rect = canvasRect();
+    await tester.tapAt(rect.topLeft + const Offset(160, 160));
+    await tester.pump();
+    await tester.tapAt(rect.topLeft + const Offset(280, 160));
+    await tester.pump();
+    await tester.tapAt(rect.topLeft + const Offset(280, 270));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('custom_finish_drawing_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('custom_object_name_field')),
+      '消防分区',
+    );
+    await tester.tap(find.byKey(const Key('custom_object_submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('消防分区'), findsWidgets);
+    expect(canvas().customObjects.length, 1);
+
+    // 绘制线（无 line 类型，走快速创建）
+    await tester.tap(find.byKey(const Key('tool_custom_line')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('indoor_custom_type_code')), findsOneWidget);
+    await tester.enterText(find.byKey(const Key('indoor_custom_type_code')), 'path');
+    await tester.enterText(find.byKey(const Key('indoor_custom_type_name')), '路径');
+    await tester.tap(find.byKey(const Key('indoor_custom_type_submit')));
+    await tester.pumpAndSettle();
+    rect = canvasRect();
+    await tester.tapAt(rect.topLeft + const Offset(120, 200));
+    await tester.pump();
+    await tester.tapAt(rect.topLeft + const Offset(300, 300));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('custom_finish_drawing_button')));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('custom_object_name_field')),
+      '巡检路线',
+    );
+    await tester.tap(find.byKey(const Key('custom_object_submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('巡检路线'), findsWidgets);
+    expect(canvas().customObjects.length, 2);
+
+    // 绘制点（已有 point 类型 t2）
+    await tester.tap(find.byKey(const Key('tool_custom_point')));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const Key('indoor_custom_type_submit')));
+    await tester.pumpAndSettle();
+    rect = canvasRect();
+    await tester.tapAt(rect.topLeft + const Offset(200, 120));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const Key('custom_object_name_field')),
+      '灭火器',
+    );
+    await tester.tap(find.byKey(const Key('custom_object_submit')));
+    await tester.pumpAndSettle();
+    expect(find.text('灭火器'), findsWidgets);
+    expect(canvas().customObjects.length, 3);
   });
 }
