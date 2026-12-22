@@ -100,6 +100,15 @@ class FloorRepository:
         )
         return int(value or 0)
 
+    @staticmethod
+    def count_for_building(db: Session, building_id: uuid.UUID) -> int:
+        value = db.scalar(
+            select(func.count())
+            .select_from(Floor)
+            .where(Floor.building_id == building_id, Floor.deleted_at.is_(None))
+        )
+        return int(value or 0)
+
 
 class SpaceRepository:
     @staticmethod

@@ -26,6 +26,7 @@ from app.models.governance import EditLog, ObjectVersion
 from app.models.indoor import Floor
 from app.models.map import AttributeDefinition, MapLayer, MapObject, ObjectType, Region
 from app.models.user import User
+from app.repositories.indoor import BuildingRepository, FloorRepository
 from app.repositories.layer import LayerRepository
 from app.repositories.object import ChunkFilter, ObjectRepository
 from app.repositories.object_type import AttributeDefinitionRepository, ObjectTypeRepository
@@ -748,6 +749,14 @@ class ObjectService:
         PermissionService.require_object(db, obj, user, PermissionLevel.EDIT.value)
         if not skip_lock_check:
             ObjectLockService.ensure_write_allowed(object_id, user.id, lock_token)
+        # 建筑级联守卫：建筑下仍有未删除楼层时不允许删除（楼层需先经 9.6 删除）
+        if BuildingRepository.get(db, obj.id) is not None:
+            floor_count = FloorRepository.count_for_building(db, obj.id)
+            if floor_count:
+                raise ValidationFailed(
+                    "建筑下存在楼层，无法删除",
+                    details={"floors": floor_count},
+                )
         old_version = obj.version
         obj.deleted_at = datetime.now(UTC)
         EditLogRepository.add(

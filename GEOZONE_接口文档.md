@@ -381,7 +381,7 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 支持 `X-Lock-Token`（锁校验同 8.4）；写 `edit_logs(action=delete)`。
 
-> buildings/spaces/doors 的删除统一走本端点（专业行随对象软删不再可见）；floor 的删除走 9.6。
+> buildings/spaces/doors 的删除统一走本端点（专业行随对象软删不再可见）；floor 的删除走 9.6。**建筑级联守卫**：建筑下存在未删除楼层时返回 **422 `VALIDATION_ERROR`**（details: `floors` 数量），需先经 9.6 删除楼层。
 
 ### 8.6 GET /api/v1/objects/{object_id}/history（view）— 版本历史
 

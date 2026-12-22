@@ -215,6 +215,13 @@ def test_building_and_floors_crud(accounts):
     again = _create_floor(client, headers, bid, name="B1third", level=-1)
     assert again["level_index"] == -1
 
+    # 8.5 建筑级联守卫：存在未删除楼层不可删（需先经 9.6 删楼层）；无楼层建筑可删
+    blocked_building = client.delete(f"/api/v1/objects/{bid}", headers=headers)
+    assert blocked_building.status_code == 422
+    assert blocked_building.json()["code"] == "VALIDATION_ERROR"
+    assert blocked_building.json()["details"]["floors"] == 3
+    assert client.delete(f"/api/v1/objects/{b2['id']}", headers=headers).status_code == 204
+
     # 越权：其他账号不可读/不可改
     other = accounts.register(prefix="bo")
     other_headers = accounts.auth_headers(other)
