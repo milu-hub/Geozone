@@ -35,13 +35,18 @@ class LayerRepository:
         return layer
 
     @staticmethod
-    def list_for_project(db: Session, project_id: uuid.UUID) -> list[MapLayer]:
-        rows = db.scalars(
+    def list_for_project(
+        db: Session, project_id: uuid.UUID, *, for_update: bool = False
+    ) -> list[MapLayer]:
+        stmt = (
             select(MapLayer)
             .where(MapLayer.project_id == project_id, MapLayer.deleted_at.is_(None))
             .order_by(MapLayer.order_index, MapLayer.id)
-        ).all()
-        return list(rows)
+        )
+        if for_update:
+            # 锁定项目全部图层并强制刷新身份映射，保证基于最新顺序/版本重排
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
+        return list(db.scalars(stmt))
 
     @staticmethod
     def next_order_index(db: Session, project_id: uuid.UUID) -> int:

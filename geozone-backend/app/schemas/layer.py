@@ -24,6 +24,7 @@ class LayerUpdateRequest(BaseModel):
 
 class LayerOrderRequest(BaseModel):
     order_index: int = Field(ge=0)
+    expected_version: int = Field(ge=1)
 
 
 class LayerOut(BaseModel):

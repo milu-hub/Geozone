@@ -235,9 +235,10 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 请求：`{ "name?", "default_visible"?, "style?", "expected_version" }` → **200**：更新后图层对象（version+1）。
 **错误：** `OBJECT_VERSION_CONFLICT`（409，details.latest_version）。
 
-### 6.4 PUT /api/v1/layers/{layer_id}/order（edit）：`{ "order_index" }`（同项目内整体重排）
+### 6.4 PUT /api/v1/layers/{layer_id}/order（edit）：`{ "order_index", "expected_version" }`（同项目内整体重排）
 
-**200：** 重排后的完整有序图层数组（项目内 0..n-1 连续编号；不改变 version）。**错误：** `VALIDATION_ERROR`（422，order_index 越界）。
+**200：** 重排后的完整有序图层数组（项目内 0..n-1 连续编号；**凡 order_index 变化的图层 version 均 +1**，目标位置未变化时为幂等空操作、不递增版本）。
+**错误：** `OBJECT_VERSION_CONFLICT`（409，details.latest_version）、`VALIDATION_ERROR`（422，order_index 越界）、`NOT_FOUND`（404）。
 
 ### 6.5 DELETE /api/v1/layers/{layer_id}（edit，空图层）→ 204
 

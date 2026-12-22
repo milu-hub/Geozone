@@ -367,34 +367,82 @@ def test_layer_crud_ordering_versioning_and_permissions(accounts):
         == 422
     )
 
-    # 整体重排：B 移到 0
-    resp = client.put(
-        f"/api/v1/layers/{layer_b['id']}/order", headers=headers, json={"order_index": 0}
+    # 重排严格乐观锁：缺版本 422 / 过期版本 409
+    assert (
+        client.put(
+            f"/api/v1/layers/{layer_b['id']}/order", headers=headers, json={"order_index": 0}
+        ).status_code
+        == 422
     )
-    assert resp.status_code == 200
+    stale_order = client.put(
+        f"/api/v1/layers/{layer_b['id']}/order",
+        headers=headers,
+        json={"order_index": 0, "expected_version": 1},
+    )
+    assert stale_order.status_code == 409
+    assert stale_order.json()["code"] == "OBJECT_VERSION_CONFLICT"
+    assert stale_order.json()["details"]["latest_version"] == 2
+
+    # 整体重排：B 移到 0；B（1→0）与 A（0→1）的 version 均 +1
+    resp = client.put(
+        f"/api/v1/layers/{layer_b['id']}/order",
+        headers=headers,
+        json={"order_index": 0, "expected_version": 2},
+    )
+    assert resp.status_code == 200, resp.text
     ordered = resp.json()
     assert [item["name"] for item in ordered] == ["标注2", "底图"]
     assert [item["order_index"] for item in ordered] == [0, 1]
-    # 重排不改变 version
-    assert next(i for i in ordered if i["id"] == layer_b["id"])["version"] == 2
+    by_id = {item["id"]: item for item in ordered}
+    assert by_id[layer_b["id"]]["version"] == 3
+    assert by_id[layer_a["id"]]["version"] == 2
 
     listed = client.get(f"/api/v1/projects/{pid}/layers", headers=headers).json()
     assert [item["name"] for item in listed] == ["标注2", "底图"]
 
-    # 再次重排：B 移回末尾
-    resp = client.put(
-        f"/api/v1/layers/{layer_b['id']}/order", headers=headers, json={"order_index": 1}
+    # 顺序变化已推进 version：对 A 用旧版本 PATCH 也会冲突
+    conflict_a = client.patch(
+        f"/api/v1/layers/{layer_a['id']}",
+        headers=headers,
+        json={"name": "底图2", "expected_version": 1},
     )
-    assert [item["name"] for item in resp.json()] == ["底图", "标注2"]
+    assert conflict_a.status_code == 409
+    assert conflict_a.json()["details"]["latest_version"] == 2
+
+    # 目标位置未变化 → 幂等空操作，不递增任何版本
+    noop = client.put(
+        f"/api/v1/layers/{layer_b['id']}/order",
+        headers=headers,
+        json={"order_index": 0, "expected_version": 3},
+    )
+    assert noop.status_code == 200
+    noop_versions = {item["id"]: item["version"] for item in noop.json()}
+    assert noop_versions == {layer_b["id"]: 3, layer_a["id"]: 2}
+
+    # 再次重排：B 移回末尾（0→1：B v4，A v3）
+    resp = client.put(
+        f"/api/v1/layers/{layer_b['id']}/order",
+        headers=headers,
+        json={"order_index": 1, "expected_version": 3},
+    )
+    assert resp.status_code == 200
+    reordered = resp.json()
+    assert [item["name"] for item in reordered] == ["底图", "标注2"]
+    reordered_versions = {item["id"]: item["version"] for item in reordered}
+    assert reordered_versions == {layer_b["id"]: 4, layer_a["id"]: 3}
 
     # 越界 / 负值
     resp = client.put(
-        f"/api/v1/layers/{layer_b['id']}/order", headers=headers, json={"order_index": 5}
+        f"/api/v1/layers/{layer_b['id']}/order",
+        headers=headers,
+        json={"order_index": 5, "expected_version": 4},
     )
     assert resp.status_code == 422
     assert resp.json()["code"] == "VALIDATION_ERROR"
     resp = client.put(
-        f"/api/v1/layers/{layer_b['id']}/order", headers=headers, json={"order_index": -1}
+        f"/api/v1/layers/{layer_b['id']}/order",
+        headers=headers,
+        json={"order_index": -1, "expected_version": 4},
     )
     assert resp.status_code == 422
 
@@ -428,7 +476,7 @@ def test_layer_crud_ordering_versioning_and_permissions(accounts):
         client.patch(
             f"/api/v1/layers/{layer_b['id']}",
             headers=other_headers,
-            json={"name": "越权", "expected_version": 2},
+            json={"name": "越权", "expected_version": 4},
         ).status_code
         == 403
     )
@@ -436,7 +484,7 @@ def test_layer_crud_ordering_versioning_and_permissions(accounts):
         client.put(
             f"/api/v1/layers/{layer_b['id']}/order",
             headers=other_headers,
-            json={"order_index": 0},
+            json={"order_index": 0, "expected_version": 4},
         ).status_code
         == 403
     )

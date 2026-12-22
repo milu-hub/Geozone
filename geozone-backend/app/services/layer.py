@@ -129,24 +129,47 @@ class LayerService:
     def reorder_layer(
         db: Session, user: User, layer_id: uuid.UUID, payload: LayerOrderRequest
     ) -> list[LayerOut]:
-        """把指定图层移动到目标位置，并对项目内全部图层做 0..n-1 连续重排。"""
+        """把指定图层移动到目标位置并做 0..n-1 连续重排（严格乐观锁）。
+
+        - 锁项目全部图层行串行化并发重排；目标图层版本必须等于 expected_version。
+        - 凡 order_index 实际发生变化的图层 version+1（含目标图层），
+          之后基于旧版本的 PATCH / 重排都会返回 OBJECT_VERSION_CONFLICT。
+        - 目标位置未变化时视为幂等空操作，不递增任何版本。
+        """
         layer = LayerRepository.get(db, layer_id)
         if layer is None:
             raise NotFound("图层不存在")
         project = _load_project(db, layer.project_id)
         PermissionService.require_project(db, project, user, PermissionLevel.EDIT.value)
 
-        layers = LayerRepository.list_for_project(db, project.id)
+        layers = LayerRepository.list_for_project(db, project.id, for_update=True)
+        target = next((item for item in layers if item.id == layer_id), None)
+        if target is None:
+            db.rollback()
+            raise NotFound("图层不存在")
+        if target.version != payload.expected_version:
+            latest_version = target.version
+            db.rollback()
+            raise ObjectVersionConflict(
+                details={
+                    "resource": "layer",
+                    "id": str(layer_id),
+                    "latest_version": latest_version,
+                }
+            )
         if payload.order_index >= len(layers):
+            db.rollback()
             raise ValidationFailed("order_index 超出范围")
-        current_index = next(i for i, item in enumerate(layers) if item.id == layer.id)
-        target = layers.pop(current_index)
+
+        current_index = layers.index(target)
+        layers.pop(current_index)
         layers.insert(payload.order_index, target)
 
         now = datetime.now(UTC)
         for index, item in enumerate(layers):
             if item.order_index != index:
                 item.order_index = index
+                item.version += 1
                 item.updated_at = now
         db.commit()
         return [_layer_out(item) for item in layers]
