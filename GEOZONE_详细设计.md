@@ -11,7 +11,7 @@
 
 ### 1.1 目的与范围
 
-本文档将概要设计落至可编码程度，覆盖：总体架构、数据库设计、后端模块设计、关键流程、缓存、安全、非功能、测试与部署。**移动端（Flutter）详细设计不在本文档范围**，客户端依据接口文档与本文档的数据约定实现。
+本文档将概要设计落至可编码程度，覆盖：总体架构、数据库设计、后端模块设计、关键流程、缓存、安全、非功能、测试、部署与前端实现计划。前端客户端（Flutter Web PC 用户端与移动端共用工程）的页面级实现计划见 10.5；页面细节可另行维护，客户端接口与数据约定以《接口文档》及本文档为准。
 
 ### 1.2 参考文档
 
@@ -884,6 +884,70 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 
 ---
 
+### 10.5 前端客户端实现计划（Flutter Web PC 用户端 / 移动端）
+
+**形态与范围：** 同一 Flutter 工程 `geozone-frontend/` 同时承载移动端（Android/iOS，后续打包）与 **PC Web 用户端**（桌面浏览器宽屏，当前优先实现）。首版不接入第三方地图 SDK 与商业底图密钥，使用自绘矢量地图画布（`CustomPaint` + `InteractiveViewer`）渲染项目区域、室外对象与导航路线；后续接入合规底图时仅替换渲染层底图并增加 GCJ-02 展示转换，存储与接口始终保持 WGS84。
+
+**技术基线：**
+- Flutter `3.50.4` / Dart `3.14.4`（`environment: sdk: ">=3.14.0 <4.0.0"`）。
+- 首版依赖仅 `http`（REST）与 `shared_preferences`（token 持久化）；不引入状态管理/路由框架（`ChangeNotifier` + `InheritedNotifier` + `Navigator`）与地图插件。
+- 运行方式：Web 预览/构建用 `flutter run -d chrome` / `flutter build web`；API 基地址由 `--dart-define=API_BASE_URL=...` 注入，默认 `http://localhost:8000`。本地开发复用后端 dev CORS；生产经 Caddy 同域或 CORS 白名单 + HTTPS。
+- 国内包镜像：`PUB_HOSTED_URL=https://pub.flutter-io.cn`；不在客户端写入任何密钥、账号或默认密码；演示数据由 `scripts/seed_demo.py` 创建。
+
+**目录结构：**
+
+```
+geozone-frontend/
+├── lib/
+│   ├── main.dart
+│   ├── app.dart                 # MaterialApp、主题、AppScope（InheritedNotifier）
+│   ├── core/                    # config、api_client、token_store、geo_utils、theme
+│   ├── models/                  # User/Workspace/Project/MapObject/Region/Layer/ObjectType/SearchResult/Favorite/Navigation
+│   ├── state/                   # AppState（认证、项目上下文、地图/收藏/导航/图层数据）
+│   └── ui/                      # login_page、home_shell、map_tab、favorites_tab、
+│                                # navigation_tab、layers_tab、profile_tab、widgets/
+├── test/                        # 模型、坐标工具、API 客户端、Widget 测试
+├── web/                         # Flutter Web 入口
+├── pubspec.yaml
+└── README.md
+```
+
+**信息架构与响应式布局：**
+- 移动端窄屏（<840dp）：底部 `NavigationBar` 五项：地图 / 收藏 / 导航 / 图层 / 我的；详情/新建/搜索结果使用底部 BottomSheet。
+- **PC Web 宽屏（≥840dp）**：左侧导航栏（五项 + 项目切换） + 顶栏搜索 + 中央地图画布/内容区 + 右侧属性/图层/详情面板；同一套页面 Widget 通过 `LayoutBuilder` 断点适配，不维护第二套业务代码。
+- 项目上下文：`selectedProjectId` 全局共享，地图/图层/新建对象/导航共用；切换项目后刷新该项目对象、区域、图层与对象类型。
+
+**认证与接口接入：**
+- `ApiClient` 统一处理 `Authorization: Bearer`、JSON 编解码与错误信封 `{code,message,request_id,details}` → `ApiException`。
+- access token 过期（401）时自动以 refresh token 调 `/auth/refresh` 轮换并重试原请求（单飞锁防止并发重复刷新）；刷新失败清除 token 回登录页；登出先调 `/auth/logout` 再清理。
+- token 持久化于 `shared_preferences`；所有几何按接口 WGS84 GeoJSON 解析；首版地图画布渲染 `geometry` 非空的室外对象与区域（室内对象待室内页面阶段接入）。
+
+**首版（第一阶段）页面范围：**
+1. 登录/注册：表单校验、接口错误提示、注册即登录。
+2. 项目与工作空间：工作空间列表选择、项目列表与创建（`POST /projects`）、项目切换。
+3. 地图页：对象分页拉取，绘制点/线/面与区域；平移缩放、点击选中弹详情、关键词搜索（`GET /search`）、新建点对象（`POST /projects/{id}/objects`，项目/平台类型选择）、收藏切换。
+4. 收藏页：收藏列表、目标摘要、取消收藏。
+5. 导航页：起点/终点对象选择、步行/车辆与无障碍开关、调用 `/navigation/plan` 展示距离/步骤/告警、导航历史查询与删除。
+6. 图层页：图层列表、默认可见开关（PATCH 带 `expected_version`）、新建、删除（空图层校验错误提示）。
+7. 我的：用户资料、工作空间与角色、创建团队空间入口、退出登录。
+
+**分阶段计划（对齐概要第 10 章）：**
+- 第一阶段（当前）：基础账户、项目、地图浏览/搜索/点对象新建、收藏、导航、图层、我的。
+- 第二阶段：地图工作台与点线面绘制/编辑、撤销恢复、导入导出界面。
+- 第三阶段：自定义对象类型、字段、模板、图层样式管理。
+- 第四阶段：建筑/楼层管理与室内二维地图编辑器、连接器。
+- 第五阶段：路线编辑与高级导航交互。
+- 第六阶段：共享权限、贡献审核、版本历史、离线缓存（SQLite）与同步队列。
+- 第七阶段：按需接入高级能力；PC Web 宽屏持续作为复杂编辑与审核的主要入口。
+
+**测试与验收：**
+- 单元测试：坐标投影/几何命中、模型 JSON 解析、API 客户端错误处理与 401 刷新重试（`package:http/testing.dart` MockClient）。
+- Widget 测试：登录/注册切换、登录进入主壳、项目地图展示与新建/收藏/导航主流程（注入 `MemoryTokenStore` + MockClient）。
+- 质量门禁：`flutter analyze && flutter test`；Web 构建校验 `flutter build web`；CI 在现有后端 job 之外新增 `frontend` job（Flutter 3.50.4）。
+- 端到端冒烟：Chrome 打开 Web 预览连接本地 API，完成 登录 → 创建项目 → 新建点对象 → 地图选中 → 搜索 → 收藏 → 规划路线 → 图层开关/新建 → 退出 全流程；演示账号由 `scripts/seed_demo.py` 创建。
+
+---
+
 ## 11. 与概要设计的差异登记
 
 | # | 差异 | 理由 |
@@ -912,4 +976,5 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 | 21 | Redis 业务缓存与失效链路落地（2026-12-22，补遗留项） | ① 统一失效模块 `services/cache_invalidation.py`：`cache_delete_pattern/cache_delete_prefix` 以 SCAN 分批删除，Redis 异常吞掉按缓存缺失/删除失败处理（TTL 兜底）；② 对象详情（`obj:u:{uid}:{oid}` 私有对象 / `obj:g:{ws}:{oid}` shared+public，TTL 10min）在权限校验后读写，写路径按 `obj:*:{oid}` 清理；③ 项目分块（`obj:g:{ws}:bbox:{hash}`，hash 含 project_id 与全部查询参数，仅项目成员走缓存，TTL 5min），对象写后按工作空间前缀清理；④ 权限结果（`auth:g:{ws}:perm:{hash}`，hash 含资源类型/ID/用户，TTL 5min）覆盖 `project_roles/region_role/layer_role/object_role`，ACL 写、成员 add/update/remove、对象写（可见性/归属/区域/图层可能变化）后按工作空间前缀清理；⑤ 导航图缓存（`nav:pub:building:{id}`，TTL 60min）缓存该建筑室内导航数据（楼层/空间/门/同层连接/跨层连接器 + 本地几何 WKT），道路仍实时按权限查询；楼层/锚定/连接/空间/门/连接器/建筑写与导入楼层后按建筑失效；⑥ 对象详情失效覆盖创建/更新/删除/版本恢复/同步/导入/审核发布/楼层锚定重算；Redis 不可用时读降级 DB，限流与编辑锁仍 503 不降级 |
 | 22 | 平台预置类型种子与每日备份脚本（2026-12-22，补遗留项） | ① 启动 lifespan 与 `GET /object-types/platform` 幂等写入 5 个平台预置类型种子（building/building_entrance/space/door/connector，`project_id NULL, is_system=true`，事务级 advisory lock 串行化）；室内接口仍保留单类型懒创建；② 新增 `docker/daily_backup.sh`（cron 每日 02:00）：PG `pg_dump -Fc` + RustFS 经 api 容器 S3 客户端流式 tar.gz（`docker/backup_rustfs.py`，仅 stdout 输出归档字节）+ SHA256SUMS + manifest/LATEST；保留 daily 7 天、周日 weekly 副本 28 天（`cp -al` 硬链，失败回退复制），仅清理匹配时间戳命名的旧目录；失败非零退出且不更新 LATEST；③ 审核员未配置时启动 warning 提示（不阻塞启动） |
 
+| 23 | 新增 PC Web 用户端（Flutter Web 宽屏）与前端实现计划（2026-12-22） | 概要设计原目标客户端为 Android/iOS；用户确认增加 PC 用户端，采用 Flutter Web 桌面浏览器宽屏形态，与移动端共用 `geozone-frontend/` 工程和业务代码；首版自绘矢量地图画布（不引入商业地图 SDK/密钥），依赖仅 `http` + `shared_preferences`；页面范围、响应式布局（移动底部导航 / PC 左导航+中地图+右属性栏）、分阶段计划与测试要求见 10.5；不改变后端接口协议、数据库结构与坐标约定 |
 **冲突时以概要设计为准的原则不变；以上差异均为"细化不违背"。**
