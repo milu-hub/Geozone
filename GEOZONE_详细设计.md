@@ -296,7 +296,7 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | direction | varchar(16) | NOT NULL DEFAULT 'two_way' | two_way/one_way_forward/one_way_backward |
 | node_refs | jsonb | | 用户绘制的路径节点引用（导航拓扑，见 4.5） |
 | data_source | varchar(32) | NOT NULL DEFAULT 'user' | user/import/platform |
-| verified_status | varchar(16) | NOT NULL DEFAULT 'unverified' | unverified/field_verified/platform_verified |
+| verified_status | varchar(32) | NOT NULL DEFAULT 'unverified' | unverified/field_verified/platform_verified（差异登记 #16） |
 
 **routes — 用户手绘路线**
 
@@ -400,7 +400,7 @@ users 1─n contributions 1─n reviews; permissions 多态 ACL
 | is_open | boolean | NOT NULL DEFAULT true | |
 | accessible | boolean | NOT NULL DEFAULT false | 无障碍 |
 | access_restriction | varchar(64) | | |
-| verified_status | varchar(16) | NOT NULL DEFAULT 'unverified' | |
+| verified_status | varchar(32) | NOT NULL DEFAULT 'unverified' | |
 
 **connections — 同层空间连接（概要设计 5.3：同层通行载体）**
 
@@ -896,5 +896,6 @@ feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 | 13 | connectors 新增 `positions` 列 + 室内平台类型懒创建（2026-12-22，9.x/10.x 落地时） | ① 接口 10.5 用 `positions: [{level_index,x,y}]` 表达电梯等连接器的逐层落点，原 from_pos/to_pos 两列无法承载 3 层以上；新增迁移 `8f2c4a91d6b3`（`ALTER TABLE connectors ADD COLUMN positions jsonb`），from_pos/to_pos 保留为首/末落点镜像语义不变；② 平台预置类型 `building / building_entrance / space / door / connector` 由室内接口首次调用时按需幂等创建（`project_id NULL, is_system=true`，事务级 advisory lock 串行化）；③ 软删楼层时将 `level_index` 移入墓碑区间（≤ -1000），使原序号可被重建楼层复用（唯一约束 `uq_floors_building_level` 为全表约束） |
 | 14 | 室内对象引用完整性守卫（2026-12-22） | ① 8.5 删除对象新增守卫（422 + details 计数）：任意对象存在子对象→children；建筑有未删楼层→floors、未删连接器→connectors；空间被未删门→doors、同层连接→connections；门/连接器/同层连接无入向引用，删除不拦截；② 门的 `space_a_id/space_b_id` 必须与门同楼层（8.2/8.4/10.3/快照恢复一致校验）；③ 跨层连接器禁止经 8.2 或 8.9 同步创建（走 10.5）、禁止经 8.4 改几何/楼层/专业属性（走 10.6）、禁止 8.7 版本恢复（快照不含 connectors 专业数据） |
 | 15 | 搜索/导航/收藏细化（2026-12-22，11~13 落地时） | ① 搜索 11.1：scope 可逗号组合，默认 mine+workspace（workspace = 可访问项目对象 + 显式 ACL 对象/区域/图层；public = 任意项目 public+published）；attrs 支持 eq/in/like/gt/lt/gte/lte/between，数值按数值比较、其余文本比较，单次最多 20 条；q 以 pg_trgm similarity>0.05 或 ILIKE 匹配名称/标签；有 q 按相似度降序、无 q 按 updated_at 降序；② 导航 4.5/12.1：不引入 networkx，以标准库 heapq 实现 Dijkstra；室外道路以几何首末点为节点（共享坐标自动连通），`node_refs` 约定为 `[起点ref, 终点ref]` 字符串数组用于跨道路拓扑合并（原文档未定义其结构）；室外端点/建筑入口按 500m 内最近点吸附道路，落点位于道路内部时按单行/双行方向拆分有向边；仅 `is_entrance=true` 且非 closed 的门经锚定投影 WGS84 衔接室内外；`travel_mode=vehicle` 仅用 `access_mode` 为 vehicle/both（空视为不限）的道路与 elevator/ramp 连接器；连接器竖向高差默认楼层高 3.5m，系数 楼梯1.5/坡道1.25/扶梯1.1/电梯1.0；steps 按同楼层/同室外连续段合并；`accessible_only=true` 存在普通路径但无无障碍路径时返回 422 ROUTE_NO_ACCESSIBLE_PATH，否则 404 ROUTE_NOT_FOUND；③ 导航图 Redis 缓存（nav:pub:building:{id}，60min）及写路径失效链路本批暂缓（与权限/对象缓存一致，当前运行时构图/直查）；④ 收藏 13：列表含 `summary` 目标摘要，目标删除/失权时为 null 且仍计入 total；DELETE 幂等 204；⑤ 手绘路线 GET 返回数组（无分页），PATCH 忽略 is_navigable；⑥ 12.3 历史 result_summary 增加 step_count |
+| 16 | verified_status 列宽修正（2026-12-22） | `roads` 与 `connectors` 的 `verified_status` 原为 `varchar(16)`，无法容纳设计枚举值 `platform_verified`（17 字符）；迁移 `b7e4c2a91f03` 拓宽为 `varchar(32)`（仅放宽长度、不重写表；downgrade 对含超长值的数据明确报错）。模型与表结构定义同步为 `varchar(32)`。 |
 
 **冲突时以概要设计为准的原则不变；以上差异均为"细化不违背"。**

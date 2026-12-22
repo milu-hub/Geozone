@@ -122,7 +122,7 @@ class Connector(Base):
     )
     access_restriction: Mapped[str | None] = mapped_column(String(64), nullable=True)
     verified_status: Mapped[str] = mapped_column(
-        String(16),
+        String(32),
         nullable=False,
         default=VerificationStatus.UNVERIFIED.value,
         server_default=VerificationStatus.UNVERIFIED.value,

@@ -259,7 +259,7 @@ class Road(Base):
         String(32), nullable=False, default="user", server_default="user"
     )
     verified_status: Mapped[str] = mapped_column(
-        String(16),
+        String(32),
         nullable=False,
         default=VerificationStatus.UNVERIFIED.value,
         server_default=VerificationStatus.UNVERIFIED.value,

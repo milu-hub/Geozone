@@ -328,7 +328,7 @@ def test_outdoor_routing_direction_modes_and_warnings(accounts):
         [[121.52, 31.0], [121.521, 31.0]],
         direction="one_way_forward",
         access_mode="foot",
-        verified="field_verified",
+        verified="platform_verified",
     )
     _create_road(
         client,
@@ -419,7 +419,7 @@ def test_entrance_to_indoor_continuous_and_routes_crud(accounts):
         type_id,
         "楼前道路",
         [[121.399, 31.20015], [121.403, 31.20015]],
-        verified="field_verified",
+        verified="platform_verified",
     )
     building = _create_building(client, headers, pid)
     bid = building["id"]
