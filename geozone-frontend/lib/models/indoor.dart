@@ -1,5 +1,98 @@
+import 'dart:math' as math;
+
+import 'package:geozone_frontend/core/local_projection.dart';
 import 'package:geozone_frontend/models/json_utils.dart';
 import 'package:geozone_frontend/models/map_object.dart';
+
+/// 楼层参考底图在本地平面中的校准摆放（详细设计 10.5 P1）。
+/// 中心/尺寸以本地米制表示，旋转角为逆时针度数（绕底图中心）。
+class BaseMapPlacement {
+  const BaseMapPlacement({
+    required this.centerX,
+    required this.centerY,
+    required this.widthM,
+    required this.heightM,
+    this.rotationDeg = 0,
+  });
+
+  final double centerX;
+  final double centerY;
+  final double widthM;
+  final double heightM;
+  final double rotationDeg;
+
+  factory BaseMapPlacement.fromJson(Map<String, dynamic> json) {
+    return BaseMapPlacement(
+      centerX: asDouble(json['center_x_m']),
+      centerY: asDouble(json['center_y_m']),
+      widthM: asDouble(json['width_m']),
+      heightM: asDouble(json['height_m']),
+      rotationDeg: asDouble(json['rotation_deg']),
+    );
+  }
+
+  Map<String, dynamic> toJson() {
+    return <String, dynamic>{
+      'center_x_m': centerX,
+      'center_y_m': centerY,
+      'width_m': widthM,
+      'height_m': heightM,
+      'rotation_deg': rotationDeg,
+    };
+  }
+
+  /// 默认按像素宽高比适配楼层平面（居中、铺满）；无平面尺寸时按 40m 宽放置。
+  static BaseMapPlacement fit({
+    double? planeWidthM,
+    double? planeHeightM,
+    required int imageWidthPx,
+    required int imageHeightPx,
+  }) {
+    final imgW = math.max(imageWidthPx, 1).toDouble();
+    final imgH = math.max(imageHeightPx, 1).toDouble();
+    if (planeWidthM != null &&
+        planeHeightM != null &&
+        planeWidthM > 0 &&
+        planeHeightM > 0) {
+      final scale = math.min(planeWidthM / imgW, planeHeightM / imgH);
+      return BaseMapPlacement(
+        centerX: _round2(planeWidthM / 2),
+        centerY: _round2(planeHeightM / 2),
+        widthM: _round2(imgW * scale),
+        heightM: _round2(imgH * scale),
+      );
+    }
+    const widthM = 40.0;
+    final heightM = _round2(widthM * imgH / imgW);
+    return BaseMapPlacement(
+      centerX: _round2(widthM / 2),
+      centerY: _round2(heightM / 2),
+      widthM: widthM,
+      heightM: heightM,
+    );
+  }
+
+  /// 本地坐标中的四角（左上、右上、右下、左下；y 轴向上）。
+  List<LocalPoint> corners() {
+    final rad = rotationDeg * math.pi / 180.0;
+    final cos = math.cos(rad);
+    final sin = math.sin(rad);
+    final hw = widthM / 2;
+    final hh = heightM / 2;
+    LocalPoint map(double dx, double dy) => LocalPoint(
+      centerX + dx * cos - dy * sin,
+      centerY + dx * sin + dy * cos,
+    );
+    return <LocalPoint>[
+      map(-hw, hh),
+      map(hw, hh),
+      map(hw, -hh),
+      map(-hw, -hh),
+    ];
+  }
+}
+
+double _round2(double value) => (value * 100).roundToDouble() / 100;
 
 /// 楼层（9.2~9.5）：本地坐标（米）通过 anchor 仿射映射到 WGS84。
 class FloorInfo {
@@ -13,6 +106,7 @@ class FloorInfo {
     this.heightM,
     required this.anchor,
     this.baseAttachmentId,
+    this.baseMapPlacement,
     required this.version,
     required this.createdAt,
     required this.updatedAt,
@@ -27,6 +121,7 @@ class FloorInfo {
   final double? heightM;
   final Map<String, dynamic> anchor;
   final String? baseAttachmentId;
+  final BaseMapPlacement? baseMapPlacement;
   final int version;
   final DateTime createdAt;
   final DateTime updatedAt;
@@ -49,6 +144,9 @@ class FloorInfo {
       heightM: asDoubleOrNull(json['height_m']),
       anchor: asMap(json['anchor']),
       baseAttachmentId: asStringOrNull(json['base_attachment_id']),
+      baseMapPlacement: plane != null && plane['base_map'] is Map
+          ? BaseMapPlacement.fromJson(asMap(plane['base_map']))
+          : null,
       version: asInt(json['version'], fallback: 1),
       createdAt: requireDateTime(json['created_at']),
       updatedAt: requireDateTime(json['updated_at']),

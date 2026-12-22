@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/foundation.dart';
 
 import 'package:geozone_frontend/core/api_client.dart';
@@ -30,6 +32,14 @@ class IndoorEditorState extends ChangeNotifier {
   List<ConnectionInfo> connections = <ConnectionInfo>[];
   List<ConnectorInfo> connectors = <ConnectorInfo>[];
 
+  // ---- 楼层参考底图（P1 上传校准）----
+  ui.Image? baseMapImage;
+  Uint8List? baseMapBytes;
+  bool baseMapLoading = false;
+  String? baseMapError;
+  String? _baseMapAttachmentId;
+  int _baseMapLoadToken = 0;
+
   bool loading = false;
   bool loadingFloor = false;
   String? errorMessage;
@@ -51,6 +61,106 @@ class IndoorEditorState extends ChangeNotifier {
   List<MapObject> get doors => floorObjects
       .where((object) => typeCodeOf(object.objectTypeId) == 'door')
       .toList();
+
+  BaseMapPlacement? get activeBaseMapPlacement {
+    final floor = activeFloor;
+    if (floor == null) {
+      return null;
+    }
+    final persisted = floor.baseMapPlacement;
+    if (persisted != null) {
+      return persisted;
+    }
+    final image = baseMapImage;
+    if (image == null) {
+      return null;
+    }
+    return BaseMapPlacement.fit(
+      planeWidthM: floor.planeWidthM,
+      planeHeightM: floor.planeHeightM,
+      imageWidthPx: image.width,
+      imageHeightPx: image.height,
+    );
+  }
+
+  @override
+  void dispose() {
+    _clearBaseMap();
+    super.dispose();
+  }
+
+  void _clearBaseMap() {
+    _baseMapLoadToken++;
+    final previous = baseMapImage;
+    baseMapImage = null;
+    baseMapBytes = null;
+    _baseMapAttachmentId = null;
+    baseMapError = null;
+    baseMapLoading = false;
+    previous?.dispose();
+  }
+
+  Future<ui.Image> _decodeImage(Uint8List bytes) async {
+    final codec = await ui.instantiateImageCodec(bytes);
+    try {
+      final frame = await codec.getNextFrame();
+      return frame.image;
+    } finally {
+      codec.dispose();
+    }
+  }
+
+  Future<void> _loadBaseMapForFloor(String floorId) async {
+    FloorInfo? floor;
+    for (final item in floors) {
+      if (item.id == floorId) {
+        floor = item;
+        break;
+      }
+    }
+    final attachmentId = floor?.baseAttachmentId;
+    if (attachmentId == null || attachmentId.isEmpty) {
+      _clearBaseMap();
+      return;
+    }
+    if (_baseMapAttachmentId == attachmentId && baseMapImage != null) {
+      return;
+    }
+    final token = ++_baseMapLoadToken;
+    baseMapLoading = true;
+    baseMapError = null;
+    notifyListeners();
+    try {
+      final data = asMap(await api.get('/api/v1/attachments/$attachmentId/url'));
+      final url = asString(data['download_url']);
+      final bytes = await api.fetchBytes(url);
+      final image = await _decodeImage(bytes);
+      if (token != _baseMapLoadToken || activeFloorId != floorId) {
+        image.dispose();
+        return;
+      }
+      final previous = baseMapImage;
+      baseMapImage = image;
+      baseMapBytes = bytes;
+      _baseMapAttachmentId = attachmentId;
+      baseMapError = null;
+      previous?.dispose();
+    } catch (error) {
+      if (token == _baseMapLoadToken && activeFloorId == floorId) {
+        final previous = baseMapImage;
+        baseMapImage = null;
+        baseMapBytes = null;
+        _baseMapAttachmentId = null;
+        baseMapError = friendlyError(error);
+        previous?.dispose();
+      }
+    } finally {
+      if (token == _baseMapLoadToken) {
+        baseMapLoading = false;
+        notifyListeners();
+      }
+    }
+  }
 
   String? get activeFloorConnectionHint {
     final floor = activeFloor;
@@ -167,6 +277,7 @@ class IndoorEditorState extends ChangeNotifier {
     connections = <ConnectionInfo>[];
     connectors = <ConnectorInfo>[];
     anchorTaskStatus = null;
+    _clearBaseMap();
     notifyListeners();
   }
 
@@ -219,6 +330,7 @@ class IndoorEditorState extends ChangeNotifier {
     if (nextFloorId == null) {
       floorObjects = <MapObject>[];
       connections = <ConnectionInfo>[];
+      _clearBaseMap();
       return;
     }
     await _loadFloorInternal(nextFloorId);
@@ -267,6 +379,7 @@ class IndoorEditorState extends ChangeNotifier {
               .map((item) => ConnectionInfo.fromJson(asMap(item)))
               .toList()
         : <ConnectionInfo>[];
+    await _loadBaseMapForFloor(floorId);
   }
 
   Future<List<MapObject>> _fetchFloorObjects(String floorId) async {
@@ -355,9 +468,11 @@ class IndoorEditorState extends ChangeNotifier {
       body['level_index'] = levelIndex;
     }
     if (planeWidthM != null && planeHeightM != null) {
+      final baseMap = floor.baseMapPlacement;
       body['plane_size'] = <String, dynamic>{
         'width_m': planeWidthM,
         'height_m': planeHeightM,
+        if (baseMap != null) 'base_map': baseMap.toJson(),
       };
     }
     if (heightM != null) {
@@ -472,6 +587,152 @@ class IndoorEditorState extends ChangeNotifier {
       anchorTaskStatus = null;
       notifyListeners();
     }
+  }
+
+  // ---- 楼层底图（P1 上传与校准）----
+
+  Future<FloorInfo> _reloadAfterFloorMutation(FloorInfo floor) async {
+    final current = building;
+    if (current != null) {
+      await _loadBuildingInternal(current.id, preferredFloorId: floor.id);
+      notifyListeners();
+    }
+    for (final item in floors) {
+      if (item.id == floor.id) {
+        return item;
+      }
+    }
+    return floor;
+  }
+
+  Future<void> _reloadOnConflict(ApiException error) async {
+    if (error.code != 'OBJECT_VERSION_CONFLICT') {
+      return;
+    }
+    try {
+      await reloadBuilding();
+    } catch (_) {
+      // 冲突后刷新失败不覆盖原始错误
+    }
+  }
+
+  /// 上传并绑定楼层参考底图：presign → 直传 → confirm → 绑定并写入默认校准。
+  Future<FloorInfo> uploadFloorPlan(
+    FloorInfo floor, {
+    required Uint8List bytes,
+    required String filename,
+    required String mime,
+  }) async {
+    ui.Image decoded;
+    try {
+      decoded = await _decodeImage(bytes);
+    } catch (_) {
+      throw const ApiException(
+        statusCode: 422,
+        code: 'IMAGE_INVALID',
+        message: '无法解析底图图片，请选择 JPG / PNG / WebP 图片',
+      );
+    }
+    final imageWidth = decoded.width;
+    final imageHeight = decoded.height;
+    decoded.dispose();
+
+    final presign = asMap(
+      await api.post(
+        '/api/v1/attachments/presign',
+        body: <String, dynamic>{
+          'kind': 'floor_plan',
+          'filename': filename,
+          'mime': mime,
+          'size_bytes': bytes.length,
+        },
+      ),
+    );
+    final attachmentId = asString(presign['attachment_id']);
+    final uploadUrl = asString(presign['upload_url']);
+    if (attachmentId.isEmpty || uploadUrl.isEmpty) {
+      throw const ApiException(
+        statusCode: 502,
+        code: 'PRESIGN_FAILED',
+        message: '获取底图上传地址失败',
+      );
+    }
+    await api.uploadToPresignedUrl(uploadUrl, bytes, contentType: mime);
+    await api.post('/api/v1/attachments/$attachmentId/confirm');
+
+    final placement = BaseMapPlacement.fit(
+      planeWidthM: floor.planeWidthM,
+      planeHeightM: floor.planeHeightM,
+      imageWidthPx: imageWidth,
+      imageHeightPx: imageHeight,
+    );
+    final planeWidth = floor.planeWidthM ?? placement.widthM;
+    final planeHeight = floor.planeHeightM ?? placement.heightM;
+    try {
+      await api.patch(
+        '/api/v1/floors/${floor.id}',
+        body: <String, dynamic>{
+          'expected_version': floor.version,
+          'base_attachment_id': attachmentId,
+          'plane_size': <String, dynamic>{
+            'width_m': planeWidth,
+            'height_m': planeHeight,
+            'base_map': placement.toJson(),
+          },
+        },
+      );
+    } on ApiException catch (error) {
+      await _reloadOnConflict(error);
+      rethrow;
+    }
+    return _reloadAfterFloorMutation(floor);
+  }
+
+  /// 保存底图校准摆放（比例/旋转/位置，写入 floors.plane_size.base_map）。
+  Future<FloorInfo> updateFloorBaseMap(
+    FloorInfo floor,
+    BaseMapPlacement placement,
+  ) async {
+    final planeWidth = floor.planeWidthM ?? placement.widthM;
+    final planeHeight = floor.planeHeightM ?? placement.heightM;
+    try {
+      await api.patch(
+        '/api/v1/floors/${floor.id}',
+        body: <String, dynamic>{
+          'expected_version': floor.version,
+          'plane_size': <String, dynamic>{
+            'width_m': planeWidth,
+            'height_m': planeHeight,
+            'base_map': placement.toJson(),
+          },
+        },
+      );
+    } on ApiException catch (error) {
+      await _reloadOnConflict(error);
+      rethrow;
+    }
+    return _reloadAfterFloorMutation(floor);
+  }
+
+  /// 移除楼层底图绑定与校准摆放（保留楼层平面尺寸）。
+  Future<FloorInfo> removeFloorPlan(FloorInfo floor) async {
+    final body = <String, dynamic>{
+      'expected_version': floor.version,
+      'base_attachment_id': null,
+    };
+    if (floor.planeWidthM != null && floor.planeHeightM != null) {
+      body['plane_size'] = <String, dynamic>{
+        'width_m': floor.planeWidthM,
+        'height_m': floor.planeHeightM,
+      };
+    }
+    try {
+      await api.patch('/api/v1/floors/${floor.id}', body: body);
+    } on ApiException catch (error) {
+      await _reloadOnConflict(error);
+      rethrow;
+    }
+    return _reloadAfterFloorMutation(floor);
   }
 
   // ---- 空间 ----

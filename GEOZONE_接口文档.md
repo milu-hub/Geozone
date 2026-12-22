@@ -456,10 +456,12 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 **200：** `BuildingOut`（同 9.1）+ `floors[]`（按 `level_index` 升序）：
 
 ```json
-{ "id", "building_id", "name", "level_index", "plane_size": { "width_m", "height_m" } | null,
+{ "id", "building_id", "name", "level_index", "plane_size": { "width_m", "height_m", "base_map"?: { "center_x_m", "center_y_m", "width_m", "height_m", "rotation_deg" } } | null,
   "height_m": 4.2 | null, "anchor": { "a", "b", "c", "d", "e", "f" },
   "base_attachment_id": null, "version": 1, "created_at", "updated_at" }
 ```
+
+`plane_size.base_map` 为可选底图校准摆放：`center_x_m/center_y_m` 为底图中心在楼层本地坐标（米），`width_m/height_m` 为底图宽高（米，决定比例），`rotation_deg` 为逆时针旋转角（默认 0，范围 -360~360）。尚未校准的楼层可省略。
 
 权限：项目 view；不可见 403。
 
@@ -470,7 +472,7 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ### 9.4 PATCH /api/v1/floors/{floor_id}（edit）
 
-请求：`{ "name?", "level_index?", "plane_size?", "height_m?", "base_attachment_id?", "expected_version" }`（base_attachment_id 绑定参考底图，附件须先经第 14 章上传确认，不存在 404）。
+请求：`{ "name?", "level_index?", "plane_size?", "height_m?", "base_attachment_id?", "expected_version" }`（base_attachment_id 绑定参考底图，附件须先经第 14 章上传确认，不存在 404；plane_size 可携带 `base_map` 保存底图校准摆放，结构见 9.2，`width_m/height_m` 必填且 >0，未知/非法字段 422）。
 **200：** 更新后楼层（version+1）。`level_index` 变更同步改写引用该层的连接器 `floor_ids` / `positions`。
 **错误：** `OBJECT_VERSION_CONFLICT`（409，details.latest_version）、`LEVEL_INDEX_DUPLICATED`（409）、`NOT_FOUND`（404）。
 

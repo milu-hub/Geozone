@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'package:geozone_frontend/core/api_client.dart';
+import 'package:geozone_frontend/core/file_picker.dart';
 import 'package:geozone_frontend/core/local_projection.dart';
 import 'package:geozone_frontend/models/indoor.dart';
 import 'package:geozone_frontend/models/json_utils.dart';
@@ -1709,6 +1710,601 @@ class _ConnectorDialogState extends State<_ConnectorDialog> {
           ),
         ],
       ),
+    );
+  }
+}
+
+// ---- 楼层底图上传与校准（详细设计 10.5 P1）----
+
+const Map<String, String> _floorPlanMimeLabels = <String, String>{
+  'image/jpeg': 'JPG',
+  'image/png': 'PNG',
+  'image/webp': 'WebP',
+};
+const int _maxFloorPlanBytes = 20 * 1024 * 1024;
+
+String _floorPlanMime(PickedFile file) {
+  var mime = file.mime.split(';').first.trim().toLowerCase();
+  if (mime == 'image/jpg') {
+    mime = 'image/jpeg';
+  }
+  if (_floorPlanMimeLabels.containsKey(mime)) {
+    return mime;
+  }
+  final lower = file.name.toLowerCase();
+  if (lower.endsWith('.png')) {
+    return 'image/png';
+  }
+  if (lower.endsWith('.jpg') || lower.endsWith('.jpeg')) {
+    return 'image/jpeg';
+  }
+  if (lower.endsWith('.webp')) {
+    return 'image/webp';
+  }
+  return mime;
+}
+
+String _sanitizeFloorPlanName(String raw) {
+  var name = raw.trim();
+  final cut = name.lastIndexOf(RegExp(r'[/\\]'));
+  if (cut >= 0) {
+    name = name.substring(cut + 1);
+  }
+  if (name.isEmpty || name == '.' || name == '..') {
+    name = 'floor_plan.png';
+  }
+  if (name.length > 255) {
+    name = name.substring(name.length - 255);
+  }
+  return name;
+}
+
+String _formatPlacementNumber(double value) {
+  final text = value.toStringAsFixed(2);
+  if (!text.contains('.')) {
+    return text;
+  }
+  return text.replaceFirst(RegExp(r'\.?0+$'), '');
+}
+
+double _roundPlacement(double value) => (value * 100).roundToDouble() / 100;
+
+Future<void> showBaseMapDialog(
+  BuildContext context,
+  IndoorEditorState editor,
+  FloorInfo floor,
+) {
+  return showDialog<void>(
+    context: context,
+    builder: (_) => _BaseMapDialog(editor: editor, floorId: floor.id),
+  );
+}
+
+class _BaseMapDialog extends StatefulWidget {
+  const _BaseMapDialog({required this.editor, required this.floorId});
+
+  final IndoorEditorState editor;
+  final String floorId;
+
+  @override
+  State<_BaseMapDialog> createState() => _BaseMapDialogState();
+}
+
+class _BaseMapDialogState extends State<_BaseMapDialog> {
+  late final TextEditingController _width;
+  late final TextEditingController _height;
+  late final TextEditingController _rotation;
+  late final TextEditingController _centerX;
+  late final TextEditingController _centerY;
+  bool _lockAspect = true;
+  bool _busy = false;
+  String? _error;
+  String? _syncedKey;
+
+  IndoorEditorState get _editor => widget.editor;
+
+  FloorInfo? get _currentFloor {
+    for (final floor in _editor.floors) {
+      if (floor.id == widget.floorId) {
+        return floor;
+      }
+    }
+    return null;
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _width = TextEditingController();
+    _height = TextEditingController();
+    _rotation = TextEditingController();
+    _centerX = TextEditingController();
+    _centerY = TextEditingController();
+    _editor.addListener(_onEditorChanged);
+    _syncFromEditor();
+  }
+
+  @override
+  void dispose() {
+    _editor.removeListener(_onEditorChanged);
+    _width.dispose();
+    _height.dispose();
+    _rotation.dispose();
+    _centerX.dispose();
+    _centerY.dispose();
+    super.dispose();
+  }
+
+  String _editorKey(FloorInfo? floor) {
+    final image = _editor.baseMapImage;
+    return '${floor?.id}|${floor?.baseAttachmentId}|${floor?.version}|${image?.width}x${image?.height}';
+  }
+
+  void _onEditorChanged() {
+    if (!mounted) {
+      return;
+    }
+    final floor = _currentFloor;
+    final key = _editorKey(floor);
+    if (key != _syncedKey) {
+      _syncedKey = key;
+      _syncFromEditor();
+    }
+    setState(() {});
+  }
+
+  void _syncFromEditor() {
+    final placement = _editor.activeBaseMapPlacement;
+    if (placement == null) {
+      _width.text = '';
+      _height.text = '';
+      _rotation.text = '';
+      _centerX.text = '';
+      _centerY.text = '';
+      return;
+    }
+    _width.text = _formatPlacementNumber(placement.widthM);
+    _height.text = _formatPlacementNumber(placement.heightM);
+    _rotation.text = _formatPlacementNumber(placement.rotationDeg);
+    _centerX.text = _formatPlacementNumber(placement.centerX);
+    _centerY.text = _formatPlacementNumber(placement.centerY);
+  }
+
+  double? get _imageAspect {
+    final image = _editor.baseMapImage;
+    if (image != null && image.width > 0) {
+      return image.height / image.width;
+    }
+    final placement = _editor.activeBaseMapPlacement;
+    if (placement != null && placement.widthM > 0) {
+      return placement.heightM / placement.widthM;
+    }
+    return null;
+  }
+
+  void _syncHeightFromWidth() {
+    if (!_lockAspect) {
+      return;
+    }
+    final ratio = _imageAspect;
+    final width = double.tryParse(_width.text.trim());
+    if (ratio == null || width == null || width <= 0) {
+      return;
+    }
+    _height.text = _formatPlacementNumber(width * ratio);
+  }
+
+  bool _isBound(FloorInfo? floor) =>
+      floor?.baseAttachmentId != null && floor!.baseAttachmentId!.isNotEmpty;
+
+  Future<void> _pickAndUpload() async {
+    if (_busy) {
+      return;
+    }
+    setState(() => _error = null);
+    PickedFile? file;
+    try {
+      file = await pickImageFile();
+    } on UnsupportedError catch (error) {
+      if (mounted) {
+        setState(() => _error = error.message ?? '当前平台暂不支持选择底图文件');
+      }
+      return;
+    } catch (error) {
+      if (mounted) {
+        setState(() => _error = '选择文件失败：$error');
+      }
+      return;
+    }
+    if (file == null || !mounted) {
+      return;
+    }
+    if (file.bytes.isEmpty) {
+      setState(() => _error = '所选文件为空');
+      return;
+    }
+    if (file.bytes.length > _maxFloorPlanBytes) {
+      setState(() => _error = '底图图片不能超过 20MB');
+      return;
+    }
+    final mime = _floorPlanMime(file);
+    if (!_floorPlanMimeLabels.containsKey(mime)) {
+      setState(() => _error = '仅支持 JPG / PNG / WebP 图片');
+      return;
+    }
+    final floor = _currentFloor;
+    if (floor == null) {
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await _editor.uploadFloorPlan(
+        floor,
+        bytes: file.bytes,
+        filename: _sanitizeFloorPlanName(file.name),
+        mime: mime,
+      );
+      if (!mounted) {
+        return;
+      }
+      _syncedKey = _editorKey(_currentFloor);
+      _syncFromEditor();
+      setState(() => _busy = false);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = friendlyError(error);
+        });
+      }
+    }
+  }
+
+  Future<void> _save() async {
+    final floor = _currentFloor;
+    if (floor == null) {
+      return;
+    }
+    if (!_isBound(floor)) {
+      setState(() => _error = '请先选择平面图图片');
+      return;
+    }
+    final width = double.tryParse(_width.text.trim());
+    final height = double.tryParse(_height.text.trim());
+    final rotation = double.tryParse(_rotation.text.trim());
+    final centerX = double.tryParse(_centerX.text.trim());
+    final centerY = double.tryParse(_centerY.text.trim());
+    if (width == null ||
+        height == null ||
+        rotation == null ||
+        centerX == null ||
+        centerY == null) {
+      setState(() => _error = '请填写完整的数字（尺寸、旋转、中心位置）');
+      return;
+    }
+    if (!width.isFinite ||
+        !height.isFinite ||
+        !rotation.isFinite ||
+        !centerX.isFinite ||
+        !centerY.isFinite ||
+        width <= 0 ||
+        height <= 0) {
+      setState(() => _error = '底图宽高须为正数');
+      return;
+    }
+    if (rotation < -360 || rotation > 360) {
+      setState(() => _error = '旋转角度须在 -360° ~ 360° 之间');
+      return;
+    }
+    final ratio = _imageAspect;
+    final effectiveHeight = _lockAspect && ratio != null ? width * ratio : height;
+    final placement = BaseMapPlacement(
+      centerX: _roundPlacement(centerX),
+      centerY: _roundPlacement(centerY),
+      widthM: _roundPlacement(width),
+      heightM: _roundPlacement(effectiveHeight),
+      rotationDeg: _roundPlacement(rotation),
+    );
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await _editor.updateFloorBaseMap(floor, placement);
+      if (!mounted) {
+        return;
+      }
+      _syncedKey = _editorKey(_currentFloor);
+      _syncFromEditor();
+      setState(() => _busy = false);
+      Navigator.of(context).maybePop();
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = friendlyError(error);
+        });
+      }
+    }
+  }
+
+  Future<void> _remove() async {
+    final floor = _currentFloor;
+    if (floor == null) {
+      return;
+    }
+    setState(() {
+      _busy = true;
+      _error = null;
+    });
+    try {
+      await _editor.removeFloorPlan(floor);
+      if (!mounted) {
+        return;
+      }
+      _syncedKey = _editorKey(_currentFloor);
+      _syncFromEditor();
+      setState(() => _busy = false);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _busy = false;
+          _error = friendlyError(error);
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final floor = _currentFloor;
+    final bound = _isBound(floor);
+    final placement = _editor.activeBaseMapPlacement;
+    final bytes = _editor.baseMapBytes;
+    final canEdit = bound && placement != null;
+    final fieldsEnabled = canEdit && !_busy;
+    return AlertDialog(
+      title: const Text('楼层底图与校准'),
+      content: SizedBox(
+        width: 520,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Text(
+                floor == null
+                    ? '楼层不存在'
+                    : '楼层：${floor.name}（level_index ${floor.levelIndex}）',
+                style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+              ),
+              const SizedBox(height: 12),
+              if (!bound) ...[
+                Text(
+                  '导入有权使用的建筑平面图作为参考底图，上传后可按比例、方向和位置校准；图片本身不自动构成准确的空间数据。',
+                  style: TextStyle(
+                    fontSize: 12,
+                    color: scheme.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: FilledButton.icon(
+                    key: const Key('base_map_pick_button'),
+                    onPressed: _busy || floor == null ? null : _pickAndUpload,
+                    icon: const Icon(Icons.upload_file_outlined, size: 18),
+                    label: const Text('选择平面图'),
+                  ),
+                ),
+              ] else ...[
+                Container(
+                  height: 170,
+                  decoration: BoxDecoration(
+                    color: scheme.surfaceContainerLow,
+                    borderRadius: BorderRadius.circular(10),
+                    border: Border.all(color: scheme.outlineVariant),
+                  ),
+                  clipBehavior: Clip.antiAlias,
+                  child: Center(
+                    child: _editor.baseMapLoading && bytes == null
+                        ? const CircularProgressIndicator(strokeWidth: 2)
+                        : bytes != null
+                        ? Image.memory(
+                            bytes,
+                            key: const Key('base_map_preview'),
+                            fit: BoxFit.contain,
+                          )
+                        : Text(
+                            _editor.baseMapError ?? '底图加载失败',
+                            style: TextStyle(color: scheme.error, fontSize: 12),
+                          ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Row(
+                  children: [
+                    Expanded(
+                      child: Text(
+                        _editor.baseMapImage != null
+                            ? '已绑定底图：${_editor.baseMapImage!.width}×${_editor.baseMapImage!.height} px'
+                            : (_editor.baseMapError ?? '已绑定底图'),
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: scheme.onSurfaceVariant,
+                        ),
+                      ),
+                    ),
+                    TextButton.icon(
+                      key: const Key('base_map_replace_button'),
+                      onPressed: _busy ? null : _pickAndUpload,
+                      icon: const Icon(Icons.swap_horiz, size: 16),
+                      label: const Text('更换底图'),
+                    ),
+                    TextButton.icon(
+                      key: const Key('base_map_remove_button'),
+                      onPressed: _busy ? null : _remove,
+                      icon: const Icon(Icons.delete_outline, size: 16),
+                      label: const Text('移除底图'),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                if (_editor.baseMapLoading && bytes == null)
+                  Text(
+                    '正在加载底图…',
+                    style: TextStyle(
+                      fontSize: 12,
+                      color: scheme.onSurfaceVariant,
+                    ),
+                  )
+                else if (placement == null)
+                  Text(
+                    '底图尚未就绪，无法校准',
+                    style: TextStyle(color: scheme.error, fontSize: 12),
+                  ),
+                AbsorbPointer(
+                  absorbing: !fieldsEnabled,
+                  child: Opacity(
+                    opacity: fieldsEnabled ? 1 : 0.55,
+                    child: Column(
+                      children: [
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                key: const Key('base_map_width_field'),
+                                controller: _width,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                    ),
+                                onChanged: (_) => _syncHeightFromWidth(),
+                                decoration: const InputDecoration(
+                                  labelText: '底图宽（米，比例）',
+                                  helperText: '对应图片原始宽度',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TextField(
+                                key: const Key('base_map_height_field'),
+                                controller: _height,
+                                readOnly: _lockAspect,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                    ),
+                                decoration: const InputDecoration(
+                                  labelText: '底图高（米）',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        CheckboxListTile(
+                          key: const Key('base_map_lock_aspect'),
+                          value: _lockAspect,
+                          onChanged: _busy
+                              ? null
+                              : (value) {
+                                  setState(() => _lockAspect = value ?? true);
+                                  if (_lockAspect) {
+                                    _syncHeightFromWidth();
+                                  }
+                                },
+                          title: const Text('锁定原始宽高比'),
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          controlAffinity: ListTileControlAffinity.leading,
+                        ),
+                        Row(
+                          children: [
+                            Expanded(
+                              child: TextField(
+                                key: const Key('base_map_rotation_field'),
+                                controller: _rotation,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                      signed: true,
+                                    ),
+                                decoration: const InputDecoration(
+                                  labelText: '旋转（°，逆时针）',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TextField(
+                                key: const Key('base_map_center_x_field'),
+                                controller: _centerX,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                      signed: true,
+                                    ),
+                                decoration: const InputDecoration(
+                                  labelText: '中心 X（米）',
+                                ),
+                              ),
+                            ),
+                            const SizedBox(width: 12),
+                            Expanded(
+                              child: TextField(
+                                key: const Key('base_map_center_y_field'),
+                                controller: _centerY,
+                                keyboardType:
+                                    const TextInputType.numberWithOptions(
+                                      decimal: true,
+                                      signed: true,
+                                    ),
+                                decoration: const InputDecoration(
+                                  labelText: '中心 Y（米）',
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 10),
+                Text(
+                  _error!,
+                  key: const Key('base_map_error'),
+                  style: TextStyle(color: scheme.error, fontSize: 12),
+                ),
+              ],
+              if (_busy) ...[
+                const SizedBox(height: 10),
+                const LinearProgressIndicator(minHeight: 2),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('base_map_close_button'),
+          onPressed: _busy ? null : () => Navigator.of(context).maybePop(),
+          child: const Text('关闭'),
+        ),
+        if (bound)
+          FilledButton(
+            key: const Key('base_map_save_button'),
+            onPressed: _busy || !canEdit ? null : _save,
+            child: const Text('保存校准'),
+          ),
+      ],
     );
   }
 }

@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -168,6 +169,60 @@ class ApiClient {
       query: query,
       authenticated: authenticated,
     );
+  }
+
+  /// 直传预签名 URL（对象存储，不带 Bearer 认证头）。
+  Future<void> uploadToPresignedUrl(
+    String url,
+    Uint8List bytes, {
+    String? contentType,
+  }) async {
+    http.Response response;
+    try {
+      response = await _http.put(
+        Uri.parse(url),
+        headers: <String, String>{
+          if (contentType != null && contentType.isNotEmpty)
+            'Content-Type': contentType,
+        },
+        body: bytes,
+      );
+    } catch (_) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'NETWORK_ERROR',
+        message: '上传文件失败，请检查网络或对象存储服务',
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        statusCode: response.statusCode,
+        code: 'UPLOAD_FAILED',
+        message: '上传文件失败（HTTP ${response.statusCode}）',
+      );
+    }
+  }
+
+  /// 读取预签名下载 URL 或任意对象存储直链的字节。
+  Future<Uint8List> fetchBytes(String url) async {
+    http.Response response;
+    try {
+      response = await _http.get(Uri.parse(url));
+    } catch (_) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'NETWORK_ERROR',
+        message: '读取文件失败，请检查网络或对象存储服务',
+      );
+    }
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw ApiException(
+        statusCode: response.statusCode,
+        code: 'FILE_FETCH_FAILED',
+        message: '读取文件失败（HTTP ${response.statusCode}）',
+      );
+    }
+    return response.bodyBytes;
   }
 
   Future<dynamic> request(

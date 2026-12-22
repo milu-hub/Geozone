@@ -897,3 +897,97 @@ def test_building_children_and_connector_guards(accounts):
 
     restore = client.post(f"/api/v1/objects/{connector['id']}/restore/1", headers=headers)
     assert restore.status_code == 422
+
+
+def test_floor_plane_size_base_map_calibration(accounts):
+    """9.4 plane_size 扩展 base_map 底图校准摆放：持久化、清理与非法参数校验。"""
+    _, headers, pid = _setup_project(accounts, "bm")
+    client = accounts.client
+    bid = _create_building(client, headers, pid)["id"]
+    floor = _create_floor(
+        client,
+        headers,
+        bid,
+        name="1F",
+        level=1,
+        plane_size={"width_m": 40, "height_m": 30},
+    )
+    placement = {
+        "center_x_m": 20,
+        "center_y_m": 15,
+        "width_m": 38,
+        "height_m": 28.5,
+        "rotation_deg": 12.5,
+    }
+    updated = client.patch(
+        f"/api/v1/floors/{floor['id']}",
+        headers=headers,
+        json={
+            "expected_version": 1,
+            "plane_size": {
+                "width_m": 40,
+                "height_m": 30,
+                "base_map": placement,
+            },
+        },
+    )
+    assert updated.status_code == 200, updated.text
+    body = updated.json()
+    assert body["version"] == 2
+    assert body["plane_size"]["width_m"] == 40.0
+    assert body["plane_size"]["height_m"] == 30.0
+    assert body["plane_size"]["base_map"] == placement
+
+    # 9.2 建筑详情同样返回嵌套校准参数
+    detail = client.get(f"/api/v1/buildings/{bid}", headers=headers)
+    assert detail.status_code == 200
+    assert detail.json()["floors"][0]["plane_size"]["base_map"] == placement
+
+    # rotation_deg 省略默认 0.0
+    default_rotation = client.patch(
+        f"/api/v1/floors/{floor['id']}",
+        headers=headers,
+        json={
+            "expected_version": 2,
+            "plane_size": {
+                "width_m": 40,
+                "height_m": 30,
+                "base_map": {
+                    "center_x_m": 10,
+                    "center_y_m": 8,
+                    "width_m": 20,
+                    "height_m": 10,
+                },
+            },
+        },
+    )
+    assert default_rotation.status_code == 200, default_rotation.text
+    assert default_rotation.json()["plane_size"]["base_map"]["rotation_deg"] == 0.0
+
+    # 不带 base_map 的 plane_size 不残留 null 键
+    cleared = client.patch(
+        f"/api/v1/floors/{floor['id']}",
+        headers=headers,
+        json={"expected_version": 3, "plane_size": {"width_m": 40, "height_m": 30}},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["plane_size"] == {"width_m": 40.0, "height_m": 30.0}
+
+    # 非法校准参数 → 422
+    invalid_placements = [
+        {"center_x_m": 0, "center_y_m": 0, "width_m": 0, "height_m": 10},
+        {"center_x_m": 0, "center_y_m": 0, "width_m": 10, "height_m": -1},
+        {"center_x_m": 0, "center_y_m": 0, "width_m": 10, "height_m": 10, "rotation_deg": 361},
+        {"center_x_m": 0, "center_y_m": 0, "width_m": 10, "height_m": 10, "extra": 1},
+        {"center_y_m": 0, "width_m": 10, "height_m": 10},
+    ]
+    for bad in invalid_placements:
+        resp = client.patch(
+            f"/api/v1/floors/{floor['id']}",
+            headers=headers,
+            json={
+                "expected_version": 4,
+                "plane_size": {"width_m": 40, "height_m": 30, "base_map": bad},
+            },
+        )
+        assert resp.status_code == 422, (bad, resp.text)

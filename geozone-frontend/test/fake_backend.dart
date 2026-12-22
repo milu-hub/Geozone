@@ -266,6 +266,8 @@ class FakeBackend {
     },
   ];
   final Map<String, Map<String, dynamic>> buildingRecords = {};
+  final Map<String, Map<String, dynamic>> attachmentRecords = {};
+  final Map<String, List<int>> uploadedObjectBytes = {};
   final Map<String, List<Map<String, dynamic>>> floorConnections = {};
   final Map<String, Map<String, dynamic>> tasks = {};
   int _seq = 0;
@@ -348,8 +350,30 @@ class FakeBackend {
     final method = request.method;
     final query = request.url.queryParameters;
     Map<String, dynamic> body = <String, dynamic>{};
-    if (request.body.isNotEmpty) {
+    final contentType = request.headers['content-type'] ?? '';
+    if (request.bodyBytes.isNotEmpty && contentType.contains('application/json')) {
       body = jsonDecode(request.body) as Map<String, dynamic>;
+    }
+
+    // 对象存储直传/直读域名（预签名 URL，不携带 Bearer）
+    if (request.url.host == 'upload.test') {
+      if (method == 'PUT') {
+        uploadedObjectBytes[path.substring(1)] = request.bodyBytes;
+        return http.Response('', 200);
+      }
+      return _error(404, 'NOT_FOUND', '上传路径不存在');
+    }
+    if (request.url.host == 'files.test') {
+      final objectId = path.substring(1);
+      final bytes = uploadedObjectBytes[objectId];
+      if (bytes == null) {
+        return _error(404, 'NOT_FOUND', '对象不存在');
+      }
+      return http.Response.bytes(
+        bytes,
+        200,
+        headers: const {'content-type': 'image/png'},
+      );
     }
 
     if (method == 'POST' && path == '/api/v1/auth/login') {
@@ -540,6 +564,48 @@ class FakeBackend {
         layers.removeAt(index);
         return http.Response('', 204);
       }
+    }
+
+    // ---- 附件（14.x，底图上传测试用）----
+    if (method == 'POST' && path == '/api/v1/attachments/presign') {
+      final id = 'att${++_seq}';
+      attachmentRecords[id] = <String, dynamic>{
+        'id': id,
+        'kind': body['kind'],
+        'filename': body['filename'],
+        'mime': body['mime'],
+        'size_bytes': body['size_bytes'],
+        'created_at': _ts,
+      };
+      return _json(<String, dynamic>{
+        'attachment_id': id,
+        'upload_url': 'http://upload.test/$id',
+        'expires_in': 900,
+      }, status: 201);
+    }
+    final attachmentConfirm = RegExp(
+      r'^/api/v1/attachments/([^/]+)/confirm$',
+    ).firstMatch(path);
+    if (attachmentConfirm != null && method == 'POST') {
+      final id = attachmentConfirm.group(1)!;
+      final record = attachmentRecords[id];
+      if (record == null || !uploadedObjectBytes.containsKey(id)) {
+        return _error(404, 'UPLOAD_NOT_FOUND', '上传对象不存在');
+      }
+      return _json(record);
+    }
+    final attachmentUrl = RegExp(
+      r'^/api/v1/attachments/([^/]+)/url$',
+    ).firstMatch(path);
+    if (attachmentUrl != null && method == 'GET') {
+      final id = attachmentUrl.group(1)!;
+      if (!attachmentRecords.containsKey(id)) {
+        return _error(404, 'NOT_FOUND', '附件不存在');
+      }
+      return _json(<String, dynamic>{
+        'download_url': 'http://files.test/$id',
+        'expires_in': 600,
+      });
     }
 
     // ---- 室内模块（M1~M6 测试用）----
@@ -904,6 +970,9 @@ class FakeBackend {
         }
         if (body['height_m'] != null) {
           floor['height_m'] = body['height_m'];
+        }
+        if (body.containsKey('base_attachment_id')) {
+          floor['base_attachment_id'] = body['base_attachment_id'];
         }
         floor['version'] = (floor['version'] as int) + 1;
         return _json(floor);

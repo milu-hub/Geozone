@@ -132,6 +132,7 @@ docker compose --env-file .env start storage api proxy
 ## 约定
 
 - 对象存储为 RustFS（S3 兼容；MinIO 官方镜像已下架，详见详细设计差异 #11）；应用启动时幂等确保 `S3_BUCKET` 存在。
+- 浏览器直传/直读预签名 URL 需配置 storage 的 `RUSTFS_CORS_ALLOWED_ORIGINS`（本地 `docker-compose.override.yml` 默认 `*`；生产通过 `.env` 填前端来源，逗号分隔，留空则 S3 不返回 CORS 头）。
 - 一切表结构变更走 Alembic 迁移（Expand-Contract，见详细设计 3.5），禁止手改生产库。
 - 密钥仅从环境变量读取，禁止写入代码/镜像/日志。
 - 错误统一走 `app/core/exceptions.py`，响应格式 `{code, message, request_id, details}`。

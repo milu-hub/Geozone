@@ -9,6 +9,8 @@ import 'package:geozone_frontend/models/json_utils.dart';
 import 'package:geozone_frontend/state/indoor_editor_state.dart';
 import 'package:geozone_frontend/state/app_state.dart';
 
+import 'test_png.dart';
+
 const bool _live = bool.fromEnvironment('LIVE_API');
 
 /// 真实后端联调测试（默认跳过）：本地 API 运行后用
@@ -228,6 +230,43 @@ void main() {
       expect(asInt(anchorResult['updated']), greaterThanOrEqualTo(3));
       expect(asDouble(indoor.activeFloor!.anchor['a']), closeTo(0.001, 1e-9));
       expect(asDouble(indoor.activeFloor!.anchor['c']), closeTo(121.4, 1e-9));
+
+      // 楼层底图（P1）：直传→确认→绑定→校准→重读→移除
+      final planBound = await indoor.uploadFloorPlan(
+        indoor.activeFloor!,
+        bytes: testFloorPlanPngBytes,
+        filename: 'live_plan.png',
+        mime: 'image/png',
+      );
+      expect(planBound.baseAttachmentId, isNotNull);
+      expect(indoor.baseMapImage, isNotNull);
+      expect(indoor.baseMapImage!.width, 2);
+      expect(indoor.baseMapImage!.height, 1);
+      // 2:1 图片适配 30×20 平面：宽 30、高 15、中心 (15,10)
+      expect(indoor.activeBaseMapPlacement?.widthM, 30);
+      expect(indoor.activeBaseMapPlacement?.heightM, 15);
+      expect(indoor.activeBaseMapPlacement?.centerX, 15);
+      expect(indoor.activeBaseMapPlacement?.centerY, 10);
+      final calibrated = await indoor.updateFloorBaseMap(
+        indoor.activeFloor!,
+        const BaseMapPlacement(
+          centerX: 12,
+          centerY: 9,
+          widthM: 20,
+          heightM: 10,
+          rotationDeg: 30,
+        ),
+      );
+      expect(calibrated.baseMapPlacement?.rotationDeg, 30);
+      expect(indoor.activeBaseMapPlacement?.widthM, 20);
+      await indoor.openBuilding(indoor.building!.id);
+      expect(indoor.activeBaseMapPlacement?.heightM, 10);
+      expect(indoor.activeBaseMapPlacement?.rotationDeg, 30);
+      expect(indoor.baseMapImage, isNotNull);
+      final planRemoved = await indoor.removeFloorPlan(indoor.activeFloor!);
+      expect(planRemoved.baseAttachmentId, isNull);
+      expect(planRemoved.baseMapPlacement, isNull);
+      expect(indoor.baseMapImage, isNull);
 
       final connector = await indoor.createConnector(
         name: '联调电梯',

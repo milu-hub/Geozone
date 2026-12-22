@@ -11,6 +11,7 @@ import 'package:geozone_frontend/models/json_utils.dart';
 import 'package:geozone_frontend/state/indoor_editor_state.dart';
 
 import 'fake_backend.dart';
+import 'test_png.dart';
 
 IndoorEditorState _buildState(FakeBackend backend) {
   final api = ApiClient(
@@ -352,5 +353,141 @@ void main() {
     state.closeBuilding();
     expect(state.building, isNull);
     expect(state.floors, isEmpty);
+  });
+
+  test('楼层底图上传/校准/移除（presign→直传→confirm→PATCH）与图片解码', () async {
+    final backend = FakeBackend();
+    final state = _buildState(backend);
+    addTearDown(state.dispose);
+
+    await state.loadBuildings();
+    await state.createBuilding(name: '底图楼');
+    final floor = await state.createFloor(
+      name: '1F',
+      levelIndex: 1,
+      planeWidthM: 40,
+      planeHeightM: 30,
+    );
+    expect(state.activeFloor?.baseAttachmentId, isNull);
+
+    final png = testFloorPlanPngBytes;
+    final bound = await state.uploadFloorPlan(
+      floor,
+      bytes: png,
+      filename: 'plan.png',
+      mime: 'image/png',
+    );
+    expect(bound.baseAttachmentId, isNotNull);
+    expect(state.activeFloor?.baseAttachmentId, bound.baseAttachmentId);
+    // 2:1 图片适配 40×30 平面：宽 40、高 20、中心 (20,15)
+    final placement = state.activeBaseMapPlacement;
+    expect(placement, isNotNull);
+    expect(placement!.widthM, 40);
+    expect(placement.heightM, 20);
+    expect(placement.centerX, 20);
+    expect(placement.centerY, 15);
+    expect(placement.rotationDeg, 0);
+    expect(state.baseMapImage, isNotNull);
+    expect(state.baseMapImage!.width, 2);
+    expect(state.baseMapImage!.height, 1);
+    expect(state.baseMapBytes, orderedEquals(png));
+
+    final presignReq = backend.requests.firstWhere(
+      (r) => r.method == 'POST' && r.url.path == '/api/v1/attachments/presign',
+    );
+    final presignBody = jsonDecode(presignReq.body) as Map<String, dynamic>;
+    expect(presignBody['kind'], 'floor_plan');
+    expect(presignBody['filename'], 'plan.png');
+    expect(presignBody['mime'], 'image/png');
+    expect(presignBody['size_bytes'], png.length);
+    expect(
+      backend.requests.any(
+        (r) => r.method == 'PUT' && r.url.host == 'upload.test',
+      ),
+      isTrue,
+    );
+    expect(
+      backend.requests.any(
+        (r) => r.method == 'POST' && r.url.path.endsWith('/confirm'),
+      ),
+      isTrue,
+    );
+    final patch = backend.requests.lastWhere(
+      (r) => r.method == 'PATCH' && r.url.path == '/api/v1/floors/${floor.id}',
+    );
+    final patchBody = jsonDecode(patch.body) as Map<String, dynamic>;
+    expect(patchBody['base_attachment_id'], bound.baseAttachmentId);
+    final planeSize = patchBody['plane_size'] as Map<String, dynamic>;
+    final baseMap = planeSize['base_map'] as Map<String, dynamic>;
+    expect(planeSize['width_m'], 40.0);
+    expect(planeSize['height_m'], 30.0);
+    expect(baseMap['center_x_m'], 20.0);
+    expect(baseMap['center_y_m'], 15.0);
+    expect(baseMap['width_m'], 40.0);
+    expect(baseMap['height_m'], 20.0);
+    expect(baseMap['rotation_deg'], 0.0);
+
+    // 校准：改比例/旋转/位置
+    final updated = await state.updateFloorBaseMap(
+      state.activeFloor!,
+      const BaseMapPlacement(
+        centerX: 18.5,
+        centerY: 14.25,
+        widthM: 30,
+        heightM: 15,
+        rotationDeg: 15,
+      ),
+    );
+    expect(updated.baseMapPlacement?.rotationDeg, 15);
+    expect(state.activeBaseMapPlacement?.widthM, 30);
+    expect(state.activeBaseMapPlacement?.centerX, 18.5);
+    expect(state.baseMapImage, isNotNull);
+
+    // 编辑楼层其他字段时保留底图校准
+    final renamed = await state.updateFloor(
+      state.activeFloor!,
+      name: '1F（改）',
+      planeWidthM: 40,
+      planeHeightM: 30,
+    );
+    expect(renamed.name, '1F（改）');
+    expect(renamed.baseMapPlacement?.widthM, 30);
+
+    // 乐观锁冲突：过期版本 → 409 并刷新
+    await expectLater(
+      state.updateFloorBaseMap(
+        bound,
+        const BaseMapPlacement(
+          centerX: 0,
+          centerY: 0,
+          widthM: 10,
+          heightM: 10,
+        ),
+      ),
+      throwsA(
+        isA<ApiException>().having(
+          (error) => error.code,
+          'code',
+          'OBJECT_VERSION_CONFLICT',
+        ),
+      ),
+    );
+    expect(state.activeFloor?.version, renamed.version);
+
+    // 移除：base_attachment_id null 且清理本地底图与摆放
+    final removed = await state.removeFloorPlan(state.activeFloor!);
+    expect(removed.baseAttachmentId, isNull);
+    expect(removed.baseMapPlacement, isNull);
+    expect(state.activeBaseMapPlacement, isNull);
+    expect(state.baseMapImage, isNull);
+    expect(state.baseMapBytes, isNull);
+    final removePatch = backend.requests.lastWhere(
+      (r) => r.method == 'PATCH' && r.url.path == '/api/v1/floors/${floor.id}',
+    );
+    final removeBody = jsonDecode(removePatch.body) as Map<String, dynamic>;
+    expect(removeBody.containsKey('base_attachment_id'), isTrue);
+    expect(removeBody['base_attachment_id'], isNull);
+    final removePlane = removeBody['plane_size'] as Map<String, dynamic>;
+    expect(removePlane.containsKey('base_map'), isFalse);
   });
 }

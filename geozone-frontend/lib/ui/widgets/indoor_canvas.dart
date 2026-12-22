@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+import 'dart:ui' as ui;
+
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 import 'package:material_ui/material_ui.dart';
 
@@ -19,6 +22,8 @@ class IndoorCanvas extends StatefulWidget {
     required this.doors,
     required this.connections,
     required this.connectors,
+    this.baseMapPlacement,
+    this.baseMapImage,
     required this.tool,
     this.selectedSpaceId,
     this.selectedDoorId,
@@ -38,6 +43,8 @@ class IndoorCanvas extends StatefulWidget {
   final List<MapObject> doors;
   final List<ConnectionInfo> connections;
   final List<ConnectorInfo> connectors;
+  final BaseMapPlacement? baseMapPlacement;
+  final ui.Image? baseMapImage;
   final IndoorCanvasTool tool;
   final String? selectedSpaceId;
   final String? selectedDoorId;
@@ -92,6 +99,10 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
 
   List<LocalPoint> _contentPoints() {
     final points = <LocalPoint>[];
+    final placement = widget.baseMapPlacement;
+    if (placement != null) {
+      points.addAll(placement.corners());
+    }
     for (final space in widget.spaces) {
       points.addAll(localPointsFromGeometry(space.localGeometry));
     }
@@ -341,6 +352,8 @@ class _IndoorCanvasState extends State<IndoorCanvas> {
                     doors: widget.doors,
                     connections: widget.connections,
                     connectors: widget.connectors,
+                    baseMapPlacement: widget.baseMapPlacement,
+                    baseMapImage: widget.baseMapImage,
                     selectedSpaceId: widget.selectedSpaceId,
                     selectedDoorId: widget.selectedDoorId,
                     selectedConnectorId: widget.selectedConnectorId,
@@ -370,6 +383,8 @@ class _IndoorPainter extends CustomPainter {
     required this.doors,
     required this.connections,
     required this.connectors,
+    required this.baseMapPlacement,
+    required this.baseMapImage,
     required this.selectedSpaceId,
     required this.selectedDoorId,
     required this.selectedConnectorId,
@@ -388,6 +403,8 @@ class _IndoorPainter extends CustomPainter {
   final List<MapObject> doors;
   final List<ConnectionInfo> connections;
   final List<ConnectorInfo> connectors;
+  final BaseMapPlacement? baseMapPlacement;
+  final ui.Image? baseMapImage;
   final String? selectedSpaceId;
   final String? selectedDoorId;
   final String? selectedConnectorId;
@@ -415,6 +432,7 @@ class _IndoorPainter extends CustomPainter {
       Paint()..color = scheme.surfaceContainerLowest,
     );
     final pixelsPerMeter = projection.scale * zoom;
+    _paintBaseMap(canvas);
     _paintGrid(canvas, size, pixelsPerMeter);
     _paintPlaneBorder(canvas);
     _paintConnections(canvas);
@@ -424,6 +442,47 @@ class _IndoorPainter extends CustomPainter {
     _paintPreviewRing(canvas);
     _paintDraft(canvas);
     _paintScaleBar(canvas, size, pixelsPerMeter);
+  }
+
+  void _paintBaseMap(Canvas canvas) {
+    final placement = baseMapPlacement;
+    if (placement == null) {
+      return;
+    }
+    final centerScreen = _screen(
+      LocalPoint(placement.centerX, placement.centerY),
+    );
+    final widthPx = placement.widthM * projection.scale * zoom;
+    final heightPx = placement.heightM * projection.scale * zoom;
+    canvas.save();
+    canvas.translate(centerScreen.dx, centerScreen.dy);
+    // 本地逆时针度数 → 屏幕 y 轴向下，取负角。
+    canvas.rotate(-placement.rotationDeg * math.pi / 180.0);
+    final rect = Rect.fromCenter(
+      center: Offset.zero,
+      width: widthPx,
+      height: heightPx,
+    );
+    final image = baseMapImage;
+    if (image != null) {
+      canvas.drawImageRect(
+        image,
+        Rect.fromLTWH(0, 0, image.width.toDouble(), image.height.toDouble()),
+        rect,
+        Paint()
+          ..filterQuality = FilterQuality.medium
+          ..color = const Color(0xE6FFFFFF),
+      );
+    } else {
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 1.4
+          ..color = scheme.outline.withValues(alpha: 0.7),
+      );
+    }
+    canvas.restore();
   }
 
   void _paintGrid(Canvas canvas, Size size, double pixelsPerMeter) {
@@ -902,6 +961,8 @@ class _IndoorPainter extends CustomPainter {
         oldDelegate.doors != doors ||
         oldDelegate.connections != connections ||
         oldDelegate.connectors != connectors ||
+        oldDelegate.baseMapPlacement != baseMapPlacement ||
+        oldDelegate.baseMapImage != baseMapImage ||
         oldDelegate.selectedSpaceId != selectedSpaceId ||
         oldDelegate.selectedDoorId != selectedDoorId ||
         oldDelegate.selectedConnectorId != selectedConnectorId ||

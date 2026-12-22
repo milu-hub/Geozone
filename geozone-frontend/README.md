@@ -13,7 +13,7 @@
 | 导航页 | 起终点对象选择、步行/车辆、仅无障碍、路线规划结果（距离/分段/告警）、导航历史查询与删除 | 12.1 / 12.3 / 12.4 |
 | 图层页 | 图层列表、默认可见开关（乐观锁 `expected_version`）、新建、删除（空图层校验） | 6.1 / 6.2 / 6.3 / 6.5 |
 | 我的页 | 用户资料、工作空间列表与切换、创建团队空间、退出登录 | 3.1 / 4.9 / 4.10 |
-| **室内二维地图编辑器**（M1~M6） | 地图页「室内地图」入口 / 建筑详情「进入室内编辑」→ 建筑列表与新建、楼层条（新建/编辑/删除、平面尺寸/层高）、自绘二维画布（本地米制坐标、网格/比例尺、平移缩放）、绘制空间、门（入口/开闭）、同层连接、跨层连接器（列表/新建/编辑/删除）、楼层锚定校准（控制点对/仿射 + 任务轮询）、选中空间单环顶点拖拽改边界、属性面板与错误提示 | 9.1~9.6、10.1~10.7、8.4 / 8.5、4.6 |
+| **室内二维地图编辑器**（M1~M6） | 地图页「室内地图」入口 / 建筑详情「进入室内编辑」→ 建筑列表与新建、楼层条（新建/编辑/删除、平面尺寸/层高）、自绘二维画布（本地米制坐标、网格/比例尺、平移缩放）、绘制空间、门（入口/开闭）、同层连接、跨层连接器（列表/新建/编辑/删除）、楼层锚定校准（控制点对/仿射 + 任务轮询）、选中空间单环顶点拖拽改边界、属性面板与错误提示；**楼层底图上传/校准/移除（P1）** | 9.1~9.6、10.1~10.7、8.4 / 8.5、4.6、14.1~14.3 |
 
 **说明**
 
@@ -33,7 +33,8 @@
   - **锚定**：楼层条「锚定」→ 控制点对（≥2）或仿射 a~f → `PUT /floors/{id}/anchor` 返回任务 → 前端每 500ms 轮询 `/tasks/{id}` 至 `done/failed`（上限 60 次）→ 刷新楼层与对象并提示重算数量；
   - **连接器**：右侧「新建连接器」→ 类型（电梯/楼梯/扶梯/坡道）、勾选 ≥2 层、逐层填写 x/y 落点（默认平面中心）、方向/开放/无障碍/核验状态/访问限制 → 列表查询 `GET /buildings/{id}/connectors`，编辑/删除走 `PATCH /connectors/{id}` / `DELETE /objects/{id}`。
 - 坐标：画布仅操作楼层本地米制坐标（x 向东、y 向北）；WGS84 由后端按 `floors.anchor` 派生，前端不改写。
-- P0 未包含：楼层参考底图（`base_attachment_id`）上传/显示/校准、自定义室内对象/区域绘制、MultiPolygon/带洞空间的顶点级编辑（P1）。
+- **楼层底图与校准（P1）**：楼层条「楼层底图」按钮 → 选择 JPG/PNG/WebP 图片（≤20MB）→ 预签名直传并绑定楼层（`PATCH /floors/{id}`，写入 `plane_size.base_map`）→ 对话框内按预览调整底图宽（米，比例）、高（可锁定宽高比联动）、旋转（逆时针°）、中心 X/Y（米）→ 保存校准；支持更换底图与移除底图（保留平面尺寸）。底图按当前楼层加载并绘制在网格下方（半透明叠加，未加载时虚线占位）。
+- P1 暂未包含：自定义室内对象/区域绘制、MultiPolygon/带洞空间的顶点级编辑。
 
 ## 技术基线
 
@@ -89,13 +90,17 @@ flutter test
 flutter build web --release
 ```
 
-测试共 41 个通过 + 1 个默认跳过（`live_backend_test`）；真实后端联调测试（默认跳过；需本地 API 在 `localhost:8000` 运行）：
+测试共 46 个通过 + 1 个默认跳过（`live_backend_test`）。
+
+**对象存储 CORS**：底图经浏览器直传/直读 RustFS 预签名 URL，需要 S3 监听器返回 CORS 头。本地 compose 覆盖编排已默认 `RUSTFS_CORS_ALLOWED_ORIGINS=*`；生产需在 `.env` 配置前端来源（逗号分隔，如 `https://app.example.com`）。如果浏览器提示跨域，可在提交栏执行 `curl -s -o /dev/null -D - -H 'Origin: http://localhost:8080' <预签名下载 URL> | grep -i access-control` 检查。
+
+真实后端联调测试（默认跳过；需本地 API 在 `localhost:8000` 运行）：
 
 ```bash
 flutter test test/live_backend_test.dart --dart-define=LIVE_API=true
 ```
 
-CI 在 `.github/workflows/ci.yml` 的 `frontend` job 中执行 `flutter pub get → analyze → test → build web`（Flutter 3.50.4）；后端 CI 同时校验新增 `GET /buildings/{id}/connectors`。
+CI 在 `.github/workflows/ci.yml` 的 `frontend` job 中执行 `flutter pub get → analyze → test → build web`（Flutter 3.50.4）；后端 CI 覆盖全部接口、迁移往返与测试。
 
 ## 常见问题
 

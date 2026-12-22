@@ -525,6 +525,10 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
     }
   }
 
+  Future<void> _editBaseMap(FloorInfo floor) async {
+    await showBaseMapDialog(context, editor, floor);
+  }
+
   Future<void> _editAnchor() async {
     final floor = editor.activeFloor;
     if (floor == null) {
@@ -814,6 +818,17 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
               icon: const Icon(Icons.edit_outlined, size: 20),
             ),
             IconButton(
+              key: const Key('base_map_button'),
+              tooltip: active.baseAttachmentId != null ? '楼层底图（已绑定）' : '楼层底图',
+              onPressed: () => _editBaseMap(active),
+              icon: Icon(
+                active.baseAttachmentId != null
+                    ? Icons.image
+                    : Icons.image_outlined,
+                size: 20,
+              ),
+            ),
+            IconButton(
               key: const Key('anchor_button'),
               tooltip: '楼层锚定',
               onPressed: _editAnchor,
@@ -946,6 +961,8 @@ class _BuildingEditorViewState extends State<_BuildingEditorView> {
               doors: editor.doors,
               connections: editor.connections,
               connectors: editor.connectors,
+              baseMapPlacement: editor.activeBaseMapPlacement,
+              baseMapImage: editor.baseMapImage,
               tool: _tool,
               selectedSpaceId: selectedSpace?.id,
               selectedDoorId: _selectedDoor?.id,

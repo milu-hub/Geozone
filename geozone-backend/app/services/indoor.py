@@ -396,7 +396,11 @@ class FloorService:
             building_id=building_id,
             name=payload.name,
             level_index=payload.level_index,
-            plane_size=payload.plane_size.model_dump() if payload.plane_size is not None else None,
+            plane_size=(
+                payload.plane_size.model_dump(exclude_none=True)
+                if payload.plane_size is not None
+                else None
+            ),
             height_m=payload.height_m,
             anchor=anchor,
             version=1,
@@ -438,7 +442,9 @@ class FloorService:
             values["level_index"] = payload.level_index
         if "plane_size" in payload.model_fields_set:
             values["plane_size"] = (
-                payload.plane_size.model_dump() if payload.plane_size is not None else None
+                payload.plane_size.model_dump(exclude_none=True)
+                if payload.plane_size is not None
+                else None
             )
         if "height_m" in payload.model_fields_set:
             values["height_m"] = payload.height_m

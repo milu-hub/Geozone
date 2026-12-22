@@ -17,11 +17,24 @@ ConnectionTypeLiteral = Literal["walkable", "passage"]
 VerificationLiteral = Literal["unverified", "field_verified", "platform_verified"]
 
 
+class BaseMapPlacement(BaseModel):
+    """楼层参考底图在本地平面中的校准摆放（中心/尺寸，米；旋转角，度，逆时针为正）。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    center_x_m: float = Field(ge=-1_000_000, le=1_000_000, allow_inf_nan=False)
+    center_y_m: float = Field(ge=-1_000_000, le=1_000_000, allow_inf_nan=False)
+    width_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    height_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    rotation_deg: float = Field(default=0.0, ge=-360, le=360, allow_inf_nan=False)
+
+
 class PlaneSize(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     width_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
     height_m: float = Field(gt=0, le=1_000_000, allow_inf_nan=False)
+    base_map: BaseMapPlacement | None = None
 
 
 class BuildingCreateRequest(BaseModel):
