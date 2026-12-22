@@ -8,7 +8,7 @@
 |---|---|---|
 | 登录 / 注册 | 表单校验、错误提示、注册即登录、Token 持久化与 401 自动刷新（单飞锁） | 2.1 / 2.2 / 2.3 / 2.4 / 3.1 |
 | 项目与空间 | 空间切换、项目切换、新建项目、创建团队空间、退出登录 | 4.1 / 4.2 / 4.9 / 4.10 |
-| 地图页 | 自绘矢量地图（区域/点线面对象/导航折线）、平移缩放、点击选中、对象详情、搜索（含公开范围开关）、新建对象、收藏切换、设为导航起终点 | 8.1 / 8.2 / 8.3 / 11.1 / 13 |
+| 地图页 | 自绘矢量地图（区域/点线面对象/导航折线）、平移缩放、点击选中、对象详情、搜索（含公开范围开关）、新建对象、收藏切换、设为导航起终点；**室外编辑器（点线面绘制、顶点编辑、撤销/恢复、删除）** | 8.1 / 8.2 / 8.3 / 8.4 / 8.5 / 11.1 / 13 |
 | 收藏页 | 收藏列表、目标摘要、取消收藏、点击对象回到地图 | 13 |
 | 导航页 | 起终点对象选择、步行/车辆、仅无障碍、路线规划结果（距离/分段/告警）、导航历史查询与删除 | 12.1 / 12.3 / 12.4 |
 | 图层页 | 图层列表、默认可见开关（乐观锁 `expected_version`）、新建、删除（空图层校验） | 6.1 / 6.2 / 6.3 / 6.5 |
@@ -21,6 +21,14 @@
 - 地图画布为自绘（`CustomPaint` + `InteractiveViewer`），不接入第三方地图 SDK，不写入任何地图密钥；存储与接口坐标一律 WGS84。
 - 首次在没有对象类型的项目里新建对象时，对话框可内联快速创建基础对象类型（点/线/面），随后按几何类别生成示例几何；已有类型时按类型 `geometry_kind` 生成。
 - 移动端打包、室内二维地图编辑器、对象编辑/版本恢复、导入导出、权限与贡献审核等属于后续阶段，详见详细设计 10.5。
+
+## 室外地图编辑器（第二阶段核心）
+
+- 入口：地图页编辑工具栏（「绘制点 / 线 / 面」与「编辑」操作、撤销/恢复按钮），浏览模式下拖动平移/滚轮缩放/点击选中，与编辑模式互斥。
+- 绘制：选择或快速创建项目对象类型（几何类型匹配）→ 点单击落点、线/面连续加点（线 ≥2 点、面 ≥3 点）→「完成」→ 命名保存（`POST /projects/{id}/objects`，WGS84 `geometry`）。
+- 顶点编辑：选中对象详情「编辑几何」→ 拖动点/单线/单外环面的顶点手柄（松手自动 `PATCH /objects/{id}` 保存，乐观锁冲突提示）；编辑态禁用平移、保留缩放；点空白退出编辑。
+- 撤销/恢复：针对顶点几何变更记录旧/新几何，撤销=PATCH 旧、恢复=PATCH 新（按最新版本）；删除对象（详情「删除」+ 确认）。
+- 暂不支持：MultiPoint/MultiLineString/MultiPolygon/带洞面的顶点编辑（此类对象隐藏「编辑几何」）。
 
 ## 室内二维地图编辑器（M1~M6 已完成）
 
@@ -52,7 +60,7 @@ geozone-frontend/
 │   ├── main.dart / app.dart          # 入口、MaterialApp、AppScope、根路由（启动/登录/主壳）
 │   ├── core/                         # config、api_client、token_store、geo_utils、local_projection、formatters、theme
 │   ├── models/                       # user/workspace/project/object_type/layer/region/map_object/indoor/search/navigation/favorite
-│   ├── state/                        # app_state（全局）、indoor_editor_state（室内编辑器数据/API/锚定轮询）
+│   ├── state/                        # app_state（全局）、map_edit_controller（室外编辑器）、indoor_editor_state（室内编辑器）
 │   └── ui/                           # login_page、home_shell、map_tab、favorites_tab、navigation_tab、layers_tab、profile_tab、indoor_workbench_page
 │       └── widgets/                  # map_canvas、indoor_canvas、indoor_dialogs、dialogs、status_widgets
 ├── test/                             # geo_utils、local_projection、models、api_client、indoor_editor_state、app_flow、app_flow_indoor、live_backend（可选联调）、fake_backend
@@ -91,7 +99,7 @@ flutter test
 flutter build web --release
 ```
 
-测试共 48 个通过 + 1 个默认跳过（`live_backend_test`）。
+测试共 52 个通过 + 1 个默认跳过（`live_backend_test`）。
 
 **对象存储 CORS**：底图经浏览器直传/直读 RustFS 预签名 URL，需要 S3 监听器返回 CORS 头。本地 compose 覆盖编排已默认 `RUSTFS_CORS_ALLOWED_ORIGINS=*`；生产需在 `.env` 配置前端来源（逗号分隔，如 `https://app.example.com`）。如果浏览器提示跨域，可在提交栏执行 `curl -s -o /dev/null -D - -H 'Origin: http://localhost:8080' <预签名下载 URL> | grep -i access-control` 检查。
 

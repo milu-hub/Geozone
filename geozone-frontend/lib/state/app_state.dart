@@ -618,6 +618,51 @@ class AppState extends ChangeNotifier {
     return selected;
   }
 
+  Future<MapObject> updateObject(
+    MapObject object, {
+    String? name,
+    String? description,
+    Map<String, dynamic>? geometry,
+  }) async {
+    final body = <String, dynamic>{'expected_version': object.version};
+    if (name != null) {
+      body['name'] = name.trim();
+    }
+    if (description != null) {
+      body['description'] = description.trim();
+    }
+    if (geometry != null) {
+      body['geometry'] = geometry;
+    }
+    final data = await api.patch('/api/v1/objects/${object.id}', body: body);
+    final updated = MapObject.fromJson(asMap(data));
+    final projectId = selectedProject?.id;
+    if (projectId != null) {
+      await _refreshObjectsOnly(projectId);
+    }
+    MapObject selected = updated;
+    for (final item in objects) {
+      if (item.id == updated.id) {
+        selected = item;
+        break;
+      }
+    }
+    if (selectedObject?.id == object.id) {
+      selectedObject = selected;
+    }
+    notifyListeners();
+    return selected;
+  }
+
+  Future<void> deleteObject(MapObject object) async {
+    await api.delete('/api/v1/objects/${object.id}');
+    objects = objects.where((item) => item.id != object.id).toList();
+    if (selectedObject?.id == object.id) {
+      selectedObject = null;
+    }
+    notifyListeners();
+  }
+
   // ---- 搜索 ----
 
   Future<void> search(String rawQuery) async {

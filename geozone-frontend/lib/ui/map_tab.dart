@@ -7,6 +7,7 @@ import 'package:geozone_frontend/core/geo_utils.dart';
 import 'package:geozone_frontend/models/map_object.dart';
 import 'package:geozone_frontend/models/search.dart';
 import 'package:geozone_frontend/state/app_state.dart';
+import 'package:geozone_frontend/state/map_edit_controller.dart';
 import 'package:geozone_frontend/ui/indoor_workbench_page.dart';
 import 'package:geozone_frontend/ui/widgets/dialogs.dart';
 import 'package:geozone_frontend/ui/widgets/map_canvas.dart';
@@ -24,10 +25,12 @@ class MapTab extends StatefulWidget {
 
 class _MapTabState extends State<MapTab> {
   final TextEditingController _searchController = TextEditingController();
+  final MapEditController _edit = MapEditController();
 
   @override
   void dispose() {
     _searchController.dispose();
+    _edit.dispose();
     super.dispose();
   }
 
@@ -90,6 +93,13 @@ class _MapTabState extends State<MapTab> {
 
   @override
   Widget build(BuildContext context) {
+    return ListenableBuilder(
+      listenable: _edit,
+      builder: (context, _) => _buildContent(context),
+    );
+  }
+
+  Widget _buildContent(BuildContext context) {
     final state = AppScope.of(context);
     final project = state.selectedProject;
     if (project == null) {
@@ -109,6 +119,8 @@ class _MapTabState extends State<MapTab> {
       child: Column(
         children: [
           _buildToolbar(context, state),
+          const SizedBox(height: 8),
+          _buildEditToolbar(context, state),
           if (state.projectError != null)
             Padding(
               padding: const EdgeInsets.only(top: 8),
@@ -255,6 +267,346 @@ class _MapTabState extends State<MapTab> {
     );
   }
 
+  Widget _buildEditToolbar(BuildContext context, AppState state) {
+    final scheme = Theme.of(context).colorScheme;
+    final mode = _edit.mode;
+    if (mode == MapEditMode.browse) {
+      return Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          const Text('编辑', style: TextStyle(fontSize: 12)),
+          _drawChip(context, 'point', Icons.place_outlined, '绘制点'),
+          _drawChip(context, 'line', Icons.polyline_outlined, '绘制线'),
+          _drawChip(context, 'polygon', Icons.select_all_outlined, '绘制面'),
+          const SizedBox(width: 8),
+          _undoRedoButtons(context),
+        ],
+      );
+    }
+    if (_edit.isDrawMode) {
+      final min = _edit.minDraftPoints;
+      final label = mode == MapEditMode.drawPoint
+          ? '点击地图放置点'
+          : '顶点 ${_edit.draft.length}（≥$min 可完成）';
+      return Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            label,
+            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+          ),
+          OutlinedButton(
+            key: const Key('map_draw_undo_point'),
+            onPressed: _edit.draft.isEmpty
+                ? null
+                : () => _edit.undoDraftPoint(),
+            child: const Text('撤销上一点'),
+          ),
+          FilledButton(
+            key: const Key('map_draw_finish'),
+            onPressed: _edit.canFinishDraw ? _finishDraw : null,
+            child: Text(mode == MapEditMode.drawPoint ? '保存' : '完成'),
+          ),
+          TextButton(
+            key: const Key('map_draw_cancel'),
+            onPressed: () => _edit.setMode(MapEditMode.browse),
+            child: const Text('取消'),
+          ),
+        ],
+      );
+    }
+    if (mode == MapEditMode.edit) {
+      return Wrap(
+        spacing: 8,
+        runSpacing: 6,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(
+            '拖动顶点调整几何，松手自动保存',
+            style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+          ),
+          TextButton(
+            key: const Key('map_edit_done'),
+            onPressed: () => _edit.stopEditing(),
+            child: const Text('完成编辑'),
+          ),
+          const SizedBox(width: 4),
+          _undoRedoButtons(context),
+        ],
+      );
+    }
+    return const SizedBox.shrink();
+  }
+
+  Widget _drawChip(
+    BuildContext context,
+    String kind,
+    IconData icon,
+    String label,
+  ) {
+    final mode = _edit.mode;
+    final selected = (mode == MapEditMode.drawPoint && kind == 'point') ||
+        (mode == MapEditMode.drawLine && kind == 'line') ||
+        (mode == MapEditMode.drawPolygon && kind == 'polygon');
+    return ChoiceChip(
+      key: Key('map_draw_$kind'),
+      selected: selected,
+      avatar: Icon(icon, size: 16),
+      label: Text(label),
+      onSelected: (_) => _startDraw(kind),
+    );
+  }
+
+  Widget _undoRedoButtons(BuildContext context) {
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        IconButton(
+          key: const Key('map_undo'),
+          tooltip: '撤销',
+          visualDensity: VisualDensity.compact,
+          onPressed: _edit.canUndo ? _undo : null,
+          icon: const Icon(Icons.undo, size: 20),
+        ),
+        IconButton(
+          key: const Key('map_redo'),
+          tooltip: '恢复',
+          visualDensity: VisualDensity.compact,
+          onPressed: _edit.canRedo ? _redo : null,
+          icon: const Icon(Icons.redo, size: 20),
+        ),
+      ],
+    );
+  }
+
+  Future<void> _startDraw(String kind) async {
+    final type = await showMapDrawTypeDialog(context, kind);
+    if (!mounted || type == null) {
+      return;
+    }
+    AppScope.read(context).selectObject(null);
+    _edit.beginDraw(kind, type.id);
+  }
+
+  void _onCanvasTap(LatLng point) {
+    if (_edit.mode == MapEditMode.drawPoint) {
+      _edit.addDraftPoint(point);
+      _finishDraw();
+      return;
+    }
+    _edit.addDraftPoint(point);
+  }
+
+  Future<void> _finishDraw() async {
+    final geometry = _edit.buildGeometry();
+    final typeId = _edit.drawObjectTypeId;
+    if (geometry == null || typeId == null) {
+      return;
+    }
+    final state = AppScope.read(context);
+    final type = state.objectTypeById(typeId);
+    final typeLabel = type?.name ?? type?.code ?? '对象';
+    final result = await showOutdoorObjectDialog(
+      context,
+      typeName: typeLabel,
+      initialName: '$typeLabel ${state.objects.length + 1}',
+    );
+    if (!mounted || result == null) {
+      return;
+    }
+    try {
+      await state.createObject(
+        name: result.name,
+        description: result.description,
+        objectTypeId: typeId,
+        geometry: geometry,
+      );
+      if (mounted) {
+        showSnack(context, '已创建对象「${result.name}」');
+      }
+    } catch (error) {
+      if (mounted) {
+        showSnack(context, friendlyError(error), error: true);
+      }
+      return;
+    }
+    _edit.reset();
+  }
+
+  void _onMapSelect(AppState state, MapObject? object) {
+    if (_edit.mode == MapEditMode.edit) {
+      if (object != null && _edit.startEditing(object)) {
+        state.selectObject(object);
+      }
+      return;
+    }
+    state.selectObject(object);
+  }
+
+  bool _geometryEditable(MapObject object) {
+    final type = object.geometry?['type'];
+    return type == 'Point' || type == 'LineString' || type == 'Polygon';
+  }
+
+  void _editObjectGeometry(MapObject object) {
+    if (!_edit.startEditing(object)) {
+      showSnack(context, '该对象几何类型暂不支持顶点编辑（仅点/线/单面）', error: true);
+      return;
+    }
+    AppScope.read(context).selectObject(object);
+  }
+
+  Future<void> _onVertexDragEnd(int index, LatLng point) async {
+    final object = _edit.editingObject;
+    if (object == null) {
+      return;
+    }
+    _edit.moveVertex(index, point);
+    final oldGeometry = object.geometry;
+    final newGeometry = _edit.buildEditedGeometry();
+    if (oldGeometry == null || newGeometry == null) {
+      return;
+    }
+    final state = AppScope.read(context);
+    try {
+      final updated = await state.updateObject(
+        object,
+        geometry: newGeometry,
+      );
+      _edit.record(
+        VertexEditAction(
+          objectId: object.id,
+          oldGeometry: oldGeometry,
+          newGeometry: newGeometry,
+        ),
+      );
+      if (_edit.editingObject?.id == object.id) {
+        _edit.startEditing(updated);
+      }
+    } catch (error) {
+      if (mounted) {
+        showSnack(context, friendlyError(error), error: true);
+      }
+    }
+  }
+
+  void _onBackgroundTap() {
+    if (_edit.mode == MapEditMode.edit) {
+      _edit.stopEditing();
+    }
+  }
+
+  MapObject? _objectById(String id) {
+    final state = AppScope.read(context);
+    for (final object in state.objects) {
+      if (object.id == id) {
+        return object;
+      }
+    }
+    return null;
+  }
+
+  Future<void> _undo() async {
+    final action = _edit.popUndo();
+    if (action == null) {
+      return;
+    }
+    final object = _objectById(action.objectId);
+    if (object == null) {
+      if (mounted) {
+        showSnack(context, '对象已不存在，无法撤销', error: true);
+      }
+      return;
+    }
+    final state = AppScope.read(context);
+    try {
+      final updated = await state.updateObject(
+        object,
+        geometry: action.oldGeometry,
+      );
+      if (_edit.editingObject?.id == object.id) {
+        _edit.startEditing(updated);
+      }
+    } catch (error) {
+      if (mounted) {
+        showSnack(context, friendlyError(error), error: true);
+      }
+    }
+  }
+
+  Future<void> _redo() async {
+    final action = _edit.popRedo();
+    if (action == null) {
+      return;
+    }
+    final object = _objectById(action.objectId);
+    if (object == null) {
+      if (mounted) {
+        showSnack(context, '对象已不存在，无法恢复', error: true);
+      }
+      return;
+    }
+    final state = AppScope.read(context);
+    try {
+      final updated = await state.updateObject(
+        object,
+        geometry: action.newGeometry,
+      );
+      if (_edit.editingObject?.id == object.id) {
+        _edit.startEditing(updated);
+      }
+    } catch (error) {
+      if (mounted) {
+        showSnack(context, friendlyError(error), error: true);
+      }
+    }
+  }
+
+  Future<void> _deleteObject(MapObject object) async {
+    final confirmed = await showConfirmDialog(
+      context,
+      title: '删除对象',
+      message: '确认删除对象「${object.name}」？',
+      confirmLabel: '删除',
+      destructive: true,
+    );
+    if (!confirmed || !mounted) {
+      return;
+    }
+    final state = AppScope.read(context);
+    try {
+      await state.deleteObject(object);
+      if (_edit.editingObject?.id == object.id) {
+        _edit.stopEditing();
+      }
+      if (mounted) {
+        showSnack(context, '对象已删除');
+      }
+    } catch (error) {
+      if (mounted) {
+        showSnack(context, friendlyError(error), error: true);
+      }
+    }
+  }
+
+  String _mapHint(AppState state) {
+    switch (_edit.mode) {
+      case MapEditMode.browse:
+        return '区域 ${state.regions.length} · 对象 ${state.objects.length} · 拖动平移 / 滚轮缩放 / 点击选中对象';
+      case MapEditMode.drawPoint:
+        return '点击地图放置点';
+      case MapEditMode.drawLine:
+      case MapEditMode.drawPolygon:
+        return '点击地图依次添加顶点';
+      case MapEditMode.edit:
+        return '拖动顶点调整几何';
+    }
+  }
+
   Widget _buildMapCard(BuildContext context, AppState state) {
     final scheme = Theme.of(context).colorScheme;
     final plan = state.lastPlan;
@@ -267,6 +619,12 @@ class _MapTabState extends State<MapTab> {
         }
       }
     }
+    final drawKind = switch (_edit.mode) {
+      MapEditMode.drawPoint => 'point',
+      MapEditMode.drawLine => 'line',
+      MapEditMode.drawPolygon => 'polygon',
+      _ => null,
+    };
     return Card(
       clipBehavior: Clip.antiAlias,
       child: Stack(
@@ -277,7 +635,16 @@ class _MapTabState extends State<MapTab> {
               regions: state.regions,
               routeLines: routeLines,
               selectedObjectId: state.selectedObject?.id,
-              onSelectObject: state.selectObject,
+              onSelectObject: (object) => _onMapSelect(state, object),
+              drawKind: drawKind,
+              draftPoints: _edit.draft,
+              editableKind: _edit.mode == MapEditMode.edit
+                  ? _edit.editableKind
+                  : null,
+              editablePoints: _edit.editablePoints,
+              onCanvasTap: _onCanvasTap,
+              onVertexDragEnd: _onVertexDragEnd,
+              onBackgroundTap: _onBackgroundTap,
             ),
           ),
           if (state.loadingProject)
@@ -332,7 +699,7 @@ class _MapTabState extends State<MapTab> {
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                   child: Text(
-                    '区域 ${state.regions.length} · 对象 ${state.objects.length} · 拖动平移 / 滚轮缩放 / 点击选中对象',
+                    _mapHint(state),
                     style: TextStyle(fontSize: 11, color: scheme.onSurfaceVariant),
                   ),
                 ),
@@ -608,6 +975,22 @@ class _MapTabState extends State<MapTab> {
           spacing: 8,
           runSpacing: 8,
           children: [
+            if (!object.isIndoor && !fromOtherProject) ...[
+              OutlinedButton.icon(
+                key: const Key('object_edit_geometry'),
+                onPressed: _geometryEditable(object)
+                    ? () => _editObjectGeometry(object)
+                    : null,
+                icon: const Icon(Icons.edit_outlined, size: 18),
+                label: const Text('编辑几何'),
+              ),
+              OutlinedButton.icon(
+                key: const Key('object_delete'),
+                onPressed: () => _deleteObject(object),
+                icon: const Icon(Icons.delete_outline, size: 18),
+                label: const Text('删除'),
+              ),
+            ],
             FilledButton.icon(
               key: const Key('favorite_toggle'),
               onPressed: () => _toggleFavorite(state, object),

@@ -14,6 +14,13 @@ class MapCanvas extends StatefulWidget {
     this.routeLines = const <List<LatLng>>[],
     this.selectedObjectId,
     this.onSelectObject,
+    this.drawKind,
+    this.draftPoints = const <LatLng>[],
+    this.editableKind,
+    this.editablePoints = const <LatLng>[],
+    this.onCanvasTap,
+    this.onVertexDragEnd,
+    this.onBackgroundTap,
   });
 
   final List<MapObject> objects;
@@ -22,17 +29,51 @@ class MapCanvas extends StatefulWidget {
   final String? selectedObjectId;
   final ValueChanged<MapObject?>? onSelectObject;
 
+  /// 绘制模式几何类型（point/line/polygon），非空表示正在绘制。
+  final String? drawKind;
+  final List<LatLng> draftPoints;
+
+  /// 编辑模式：可拖拽顶点类型与顶点（点/开环线/开环面）。
+  final String? editableKind;
+  final List<LatLng> editablePoints;
+
+  final ValueChanged<LatLng>? onCanvasTap;
+  final void Function(int index, LatLng point)? onVertexDragEnd;
+  final VoidCallback? onBackgroundTap;
+
   @override
   State<MapCanvas> createState() => _MapCanvasState();
 }
 
 class _MapCanvasState extends State<MapCanvas> {
   final TransformationController _controller = TransformationController();
+  int? _dragVertexIndex;
+  LatLng? _dragPoint;
 
   @override
   void dispose() {
     _controller.dispose();
     super.dispose();
+  }
+
+  bool get _interactiveEditing =>
+      widget.drawKind != null || widget.editableKind != null;
+
+  int? _hitVertex(Offset point, MapProjection projection) {
+    if (widget.editableKind == null) {
+      return null;
+    }
+    var bestIndex = -1;
+    var bestDistance = 16.0;
+    for (var i = 0; i < widget.editablePoints.length; i++) {
+      final distance =
+          (projection.project(widget.editablePoints[i]) - point).distance;
+      if (distance <= bestDistance) {
+        bestDistance = distance;
+        bestIndex = i;
+      }
+    }
+    return bestIndex >= 0 ? bestIndex : null;
   }
 
   List<MapObject> get _drawableObjects {
@@ -178,6 +219,8 @@ class _MapCanvasState extends State<MapCanvas> {
             constrained: false,
             minScale: 1.0,
             maxScale: 12.0,
+            panEnabled: !_interactiveEditing,
+            scaleEnabled: true,
             boundaryMargin: const EdgeInsets.all(240),
             child: SizedBox(
               width: size.width,
@@ -185,12 +228,64 @@ class _MapCanvasState extends State<MapCanvas> {
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTapUp: (details) {
+                  final local = details.localPosition;
+                  if (widget.drawKind != null) {
+                    widget.onCanvasTap?.call(projection.unproject(local));
+                    return;
+                  }
+                  if (widget.editableKind != null) {
+                    final hit = _hitTest(
+                      local,
+                      projection,
+                      drawableObjects,
+                    );
+                    if (hit != null) {
+                      widget.onSelectObject?.call(hit);
+                    } else {
+                      widget.onBackgroundTap?.call();
+                    }
+                    return;
+                  }
                   final hit = _hitTest(
-                    details.localPosition,
+                    local,
                     projection,
                     drawableObjects,
                   );
                   widget.onSelectObject?.call(hit);
+                },
+                onPanStart: (details) {
+                  if (widget.editableKind == null) {
+                    return;
+                  }
+                  final index = _hitVertex(
+                    details.localPosition,
+                    projection,
+                  );
+                  setState(() {
+                    _dragVertexIndex = index;
+                    _dragPoint = index == null
+                        ? null
+                        : projection.unproject(details.localPosition);
+                  });
+                },
+                onPanUpdate: (details) {
+                  if (_dragVertexIndex == null) {
+                    return;
+                  }
+                  setState(() {
+                    _dragPoint = projection.unproject(details.localPosition);
+                  });
+                },
+                onPanEnd: (_) {
+                  final index = _dragVertexIndex;
+                  final point = _dragPoint;
+                  if (index != null && point != null) {
+                    widget.onVertexDragEnd?.call(index, point);
+                  }
+                  setState(() {
+                    _dragVertexIndex = null;
+                    _dragPoint = null;
+                  });
                 },
                 child: CustomPaint(
                   size: size,
@@ -200,6 +295,12 @@ class _MapCanvasState extends State<MapCanvas> {
                     objects: drawableObjects,
                     routeLines: widget.routeLines,
                     selectedObjectId: widget.selectedObjectId,
+                    drawKind: widget.drawKind,
+                    draftPoints: widget.draftPoints,
+                    editableKind: widget.editableKind,
+                    editablePoints: widget.editablePoints,
+                    dragVertexIndex: _dragVertexIndex,
+                    dragPoint: _dragPoint,
                     scheme: scheme,
                     textDirection: Directionality.of(context),
                   ),
@@ -220,6 +321,12 @@ class _MapPainter extends CustomPainter {
     required this.objects,
     required this.routeLines,
     required this.selectedObjectId,
+    this.drawKind,
+    this.draftPoints = const <LatLng>[],
+    this.editableKind,
+    this.editablePoints = const <LatLng>[],
+    this.dragVertexIndex,
+    this.dragPoint,
     required this.scheme,
     required this.textDirection,
   });
@@ -229,6 +336,12 @@ class _MapPainter extends CustomPainter {
   final List<MapObject> objects;
   final List<List<LatLng>> routeLines;
   final String? selectedObjectId;
+  final String? drawKind;
+  final List<LatLng> draftPoints;
+  final String? editableKind;
+  final List<LatLng> editablePoints;
+  final int? dragVertexIndex;
+  final LatLng? dragPoint;
   final ColorScheme scheme;
   final TextDirection textDirection;
 
@@ -269,8 +382,114 @@ class _MapPainter extends CustomPainter {
       _paintObject(canvas, object);
     }
 
+    _paintDraft(canvas);
+    _paintEditableVertices(canvas);
+
     for (final line in routeLines) {
       _paintRoute(canvas, line);
+    }
+  }
+
+  static const Color _drawColor = Color(0xFF1E88E5);
+
+  void _paintDraft(Canvas canvas) {
+    final kind = drawKind;
+    if (kind == null) {
+      return;
+    }
+    final points = draftPoints.map(projection.project).toList();
+    final vertexPaint = Paint()..color = _drawColor;
+    if (kind == 'point') {
+      if (points.isNotEmpty) {
+        canvas.drawCircle(points.first, 7, Paint()..color = _drawColor);
+        canvas.drawCircle(
+          points.first,
+          3,
+          Paint()..color = Colors.white,
+        );
+      }
+      return;
+    }
+    for (final point in points) {
+      canvas.drawCircle(point, 4.5, Paint()..color = Colors.white);
+      canvas.drawCircle(point, 3, vertexPaint);
+    }
+    if (points.length >= 2) {
+      final path = Path()..moveTo(points.first.dx, points.first.dy);
+      for (var i = 1; i < points.length; i++) {
+        path.lineTo(points[i].dx, points[i].dy);
+      }
+      if (kind == 'polygon') {
+        path.close();
+        canvas.drawPath(
+          path,
+          Paint()..color = _drawColor.withValues(alpha: 0.12),
+        );
+      }
+      canvas.drawPath(
+        path,
+        Paint()
+          ..color = _drawColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2.5
+          ..strokeCap = StrokeCap.round
+          ..strokeJoin = StrokeJoin.round,
+      );
+    }
+  }
+
+  void _paintEditableVertices(Canvas canvas) {
+    if (editableKind == null || editablePoints.isEmpty) {
+      return;
+    }
+    final stroke = Paint()
+      ..color = _drawColor
+      ..style = PaintingStyle.stroke
+      ..strokeWidth = 2.5
+      ..strokeCap = StrokeCap.round
+      ..strokeJoin = StrokeJoin.round;
+
+    // 编辑中的几何轮廓
+    final effectivePoints = <LatLng>[
+      for (var i = 0; i < editablePoints.length; i++)
+        (i == dragVertexIndex && dragPoint != null)
+            ? dragPoint!
+            : editablePoints[i],
+    ];
+    if (effectivePoints.length >= 2) {
+      final path = Path()
+        ..moveTo(
+          projection.project(effectivePoints.first).dx,
+          projection.project(effectivePoints.first).dy,
+        );
+      for (var i = 1; i < effectivePoints.length; i++) {
+        final offset = projection.project(effectivePoints[i]);
+        path.lineTo(offset.dx, offset.dy);
+      }
+      if (editableKind == 'polygon') {
+        path.close();
+      }
+      canvas.drawPath(path, stroke);
+    }
+
+    for (var i = 0; i < editablePoints.length; i++) {
+      final latLng = (i == dragVertexIndex && dragPoint != null)
+          ? dragPoint!
+          : editablePoints[i];
+      final center = projection.project(latLng);
+      final rect = Rect.fromCenter(
+        center: center,
+        width: 12,
+        height: 12,
+      );
+      canvas.drawRect(rect, Paint()..color = Colors.white);
+      canvas.drawRect(
+        rect,
+        Paint()
+          ..color = _drawColor
+          ..style = PaintingStyle.stroke
+          ..strokeWidth = 2,
+      );
     }
   }
 
@@ -538,6 +757,12 @@ class _MapPainter extends CustomPainter {
         oldDelegate.regions != regions ||
         oldDelegate.routeLines != routeLines ||
         oldDelegate.selectedObjectId != selectedObjectId ||
+        oldDelegate.drawKind != drawKind ||
+        oldDelegate.draftPoints != draftPoints ||
+        oldDelegate.editableKind != editableKind ||
+        oldDelegate.editablePoints != editablePoints ||
+        oldDelegate.dragVertexIndex != dragVertexIndex ||
+        oldDelegate.dragPoint != dragPoint ||
         oldDelegate.scheme != scheme ||
         oldDelegate.projection != projection;
   }

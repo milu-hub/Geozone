@@ -270,7 +270,7 @@ class FakeBackend {
   final Map<String, List<int>> uploadedObjectBytes = {};
   final Map<String, List<Map<String, dynamic>>> floorConnections = {};
   final Map<String, Map<String, dynamic>> tasks = {};
-  int _seq = 0;
+  int _seq = 1000;
 
   String typeCodeFor(String typeId) => _typeCode(typeId);
 
@@ -1168,6 +1168,9 @@ class FakeBackend {
         }
         if (body['local_geometry'] != null) {
           obj['local_geometry'] = body['local_geometry'];
+        }
+        if (body['geometry'] != null) {
+          obj['geometry'] = body['geometry'];
         }
         if (body['professional'] is Map) {
           final incoming = Map<String, dynamic>.from(body['professional'] as Map);

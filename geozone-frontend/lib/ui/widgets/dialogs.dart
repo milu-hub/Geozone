@@ -725,3 +725,363 @@ class _CreateTeamWorkspaceDialogState
     );
   }
 }
+
+// ---- 室外地图编辑器：绘制类型选择 + 对象命名 ----
+
+String _mapKindDefaultCode(String kind) {
+  switch (kind) {
+    case 'line':
+      return 'road_line';
+    case 'point':
+      return 'poi';
+    default:
+      return 'zone';
+  }
+}
+
+String _mapKindDefaultName(String kind) {
+  switch (kind) {
+    case 'line':
+      return '道路/线';
+    case 'point':
+      return '地点';
+    default:
+      return '区域';
+  }
+}
+
+String _mapKindLabel(String kind) {
+  switch (kind) {
+    case 'point':
+      return '点';
+    case 'line':
+      return '线';
+    case 'polygon':
+      return '面';
+    default:
+      return kind;
+  }
+}
+
+/// 选择或快速创建用于室外绘制的对象类型。
+Future<ObjectType?> showMapDrawTypeDialog(
+  BuildContext context,
+  String geometryKind,
+) {
+  return showDialog<ObjectType>(
+    context: context,
+    builder: (_) => _MapDrawTypeDialog(geometryKind: geometryKind),
+  );
+}
+
+class _MapDrawTypeDialog extends StatefulWidget {
+  const _MapDrawTypeDialog({required this.geometryKind});
+
+  final String geometryKind;
+
+  @override
+  State<_MapDrawTypeDialog> createState() => _MapDrawTypeDialogState();
+}
+
+class _MapDrawTypeDialogState extends State<_MapDrawTypeDialog> {
+  late final TextEditingController _code;
+  late final TextEditingController _name;
+  String? _typeId;
+  bool _creating = false;
+  bool _busy = false;
+  String? _error;
+
+  List<ObjectType> _matching(AppState state) {
+    final kind = widget.geometryKind;
+    return state.allObjectTypes
+        .where(
+          (type) => type.geometryKind == kind || type.geometryKind == 'any',
+        )
+        .toList();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _code = TextEditingController(text: _mapKindDefaultCode(widget.geometryKind));
+    _name = TextEditingController(text: _mapKindDefaultName(widget.geometryKind));
+  }
+
+  @override
+  void dispose() {
+    _code.dispose();
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit(AppState state) async {
+    if (_creating) {
+      final code = _code.text.trim();
+      final name = _name.text.trim();
+      if (code.isEmpty || name.isEmpty) {
+        setState(() => _error = '请填写类型编码与名称');
+        return;
+      }
+      setState(() {
+        _busy = true;
+        _error = null;
+      });
+      try {
+        final created = await state.createObjectType(
+          code: code,
+          name: name,
+          geometryKind: widget.geometryKind,
+        );
+        if (mounted) {
+          Navigator.of(context).pop(created);
+        }
+      } catch (error) {
+        if (mounted) {
+          setState(() {
+            _busy = false;
+            _error = friendlyError(error);
+          });
+        }
+      }
+      return;
+    }
+    final typeId = _typeId;
+    if (typeId == null) {
+      setState(() => _error = '请选择对象类型');
+      return;
+    }
+    for (final type in _matching(state)) {
+      if (type.id == typeId) {
+        Navigator.of(context).pop(type);
+        return;
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final state = AppScope.of(context);
+    final scheme = Theme.of(context).colorScheme;
+    final matching = _matching(state);
+    if (_typeId == null && matching.isNotEmpty && !_creating) {
+      _typeId = matching.first.id;
+    }
+    return AlertDialog(
+      title: Text('绘制${_mapKindLabel(widget.geometryKind)} · 选择对象类型'),
+      content: SizedBox(
+        width: 420,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!_creating && matching.isNotEmpty) ...[
+                InputDecorator(
+                  decoration: const InputDecoration(labelText: '对象类型'),
+                  child: DropdownButtonHideUnderline(
+                    child: DropdownButton<String>(
+                      key: const Key('map_draw_type_dropdown'),
+                      value: _typeId,
+                      isExpanded: true,
+                      items: matching
+                          .map(
+                            (type) => DropdownMenuItem<String>(
+                              value: type.id,
+                              child: Text(
+                                '${type.name}（${_mapKindLabel(type.geometryKind)}）',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) => setState(() => _typeId = value),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 8),
+                Align(
+                  alignment: Alignment.centerLeft,
+                  child: TextButton.icon(
+                    key: const Key('map_draw_type_new_button'),
+                    onPressed: _busy
+                        ? null
+                        : () => setState(() {
+                            _creating = true;
+                            _code.text = _mapKindDefaultCode(widget.geometryKind);
+                            _name.text = _mapKindDefaultName(widget.geometryKind);
+                          }),
+                    icon: const Icon(Icons.add, size: 16),
+                    label: const Text('新建类型'),
+                  ),
+                ),
+              ] else ...[
+                Text(
+                  '还没有可用的「${_mapKindLabel(widget.geometryKind)}」类型，将先创建一个对象类型。',
+                  style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                ),
+                const SizedBox(height: 12),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const Key('map_draw_type_code'),
+                        controller: _code,
+                        decoration: const InputDecoration(
+                          labelText: '类型编码',
+                          helperText: '字母开头，如 zone / road',
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: TextField(
+                        key: const Key('map_draw_type_name'),
+                        controller: _name,
+                        decoration: const InputDecoration(labelText: '类型名称'),
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: 8),
+                Text(
+                  '几何类型：${_mapKindLabel(widget.geometryKind)}',
+                  style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+                ),
+              ],
+              if (_error != null) ...[
+                const SizedBox(height: 8),
+                Text(_error!, style: TextStyle(color: scheme.error, fontSize: 12)),
+              ],
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('map_draw_type_cancel'),
+          onPressed: _busy ? null : () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('map_draw_type_submit'),
+          onPressed: _busy ? null : () => _submit(state),
+          child: const Text('确定'),
+        ),
+      ],
+    );
+  }
+}
+
+/// 命名已绘制对象（名称 + 可选描述）。
+Future<({String name, String description})?> showOutdoorObjectDialog(
+  BuildContext context, {
+  required String typeName,
+  String? initialName,
+}) {
+  return showDialog<({String name, String description})>(
+    context: context,
+    builder: (_) => _OutdoorObjectDialog(
+      typeName: typeName,
+      initialName: initialName,
+    ),
+  );
+}
+
+class _OutdoorObjectDialog extends StatefulWidget {
+  const _OutdoorObjectDialog({
+    required this.typeName,
+    this.initialName,
+  });
+
+  final String typeName;
+  final String? initialName;
+
+  @override
+  State<_OutdoorObjectDialog> createState() => _OutdoorObjectDialogState();
+}
+
+class _OutdoorObjectDialogState extends State<_OutdoorObjectDialog> {
+  late final TextEditingController _name;
+  late final TextEditingController _description;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _name = TextEditingController(text: widget.initialName ?? '');
+    _description = TextEditingController();
+  }
+
+  @override
+  void dispose() {
+    _name.dispose();
+    _description.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final name = _name.text.trim();
+    if (name.isEmpty) {
+      setState(() => _error = '请输入对象名称');
+      return;
+    }
+    Navigator.of(context).pop(
+      (name: name, description: _description.text.trim()),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('保存地图对象'),
+      content: SizedBox(
+        width: 420,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              '对象类型：${widget.typeName}',
+              style: TextStyle(fontSize: 12, color: scheme.onSurfaceVariant),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('outdoor_object_name_field'),
+              controller: _name,
+              autofocus: true,
+              maxLength: 128,
+              decoration: const InputDecoration(
+                labelText: '名称',
+                counterText: '',
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('outdoor_object_desc_field'),
+              controller: _description,
+              maxLines: 3,
+              decoration: const InputDecoration(labelText: '描述（可选）'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(_error!, style: TextStyle(color: scheme.error, fontSize: 12)),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          key: const Key('outdoor_object_cancel'),
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('outdoor_object_submit'),
+          onPressed: _submit,
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
