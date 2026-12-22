@@ -803,6 +803,8 @@ level 需求: 读=view, 写(含锁)=edit, 分享/删除=manage
 
 恢复演练：每季度手动执行一次备份恢复到临时库并抽查。
 
+**发布前快照（迁移前必做）：** `geozone-backend/docker/pre_release_snapshot.sh` 在 `alembic upgrade head` 前执行：记录迁移前 alembic revision、git commit/分支与 compose 镜像，产出 `$BACKUP_DIR/pre_release/<UTC 时间戳>/{geozone_<TS>.dump, rustfs_<TS>.tar.gz, SHA256SUMS, manifest.txt}`，默认在临时库执行 `pg_restore --exit-on-error` 恢复演练（比对 public 表数量与 alembic revision 后删除临时库）；任一步失败非零退出并写 `FAILED`、不更新 `LATEST`。快照不参与每日备份自动清理；线上建议 `BACKUP_DIR=/var/backups/geozone`。
+
 ### 8.4 故障降级矩阵
 
 | 故障 | 行为 |
@@ -852,7 +854,7 @@ dev 用 `docker-compose.override.yml`：api 挂载源码 + `--reload`；db 端�
 feature/* → PR（CI: ruff+mypy+pytest+build）→ review → merge main
 → tag vX.Y.Z → CI 构建并推送镜像
 → 服务器: docker compose pull
-→ 发布步骤: alembic upgrade head（独立一次执行）
+→ 发布步骤: docker/pre_release_snapshot.sh（迁移前快照，见 8.3；先备份再迁移）→ alembic upgrade head（独立一次执行）
 → docker compose up -d（滚动：先起 1 新实例 readyz 通过再替换旧实例）
 回滚: compose 按上一 tag 重新 up + 必要时 alembic downgrade -1（仅限非破坏迁移，3.5）
 ```

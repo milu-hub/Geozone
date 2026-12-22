@@ -53,6 +53,46 @@ docker run --rm -v "$(pwd):/app" -w /app python:3.14-slim \
   sh -c "pip install -q -r requirements-dev.txt && ruff check . && pytest"
 ```
 
+## 发布前快照（迁移前必做）
+
+线上执行 `alembic upgrade head` 前，先用 `docker/pre_release_snapshot.sh` 生成迁移前快照（PostgreSQL 全库 + RustFS 数据目录 + 校验和 + 恢复演练）：
+
+```bash
+# 1) 迁移前快照（线上建议指定独立备份目录；默认 <仓库根>/backups）
+BACKUP_DIR=/var/backups/geozone geozone-backend/docker/pre_release_snapshot.sh
+
+# 2) 应用迁移（发布步骤，独立执行；用一次性容器运行迁移）
+cd geozone-backend
+docker compose --env-file .env run --rm --no-deps api alembic upgrade head
+
+# 3) 启动/滚动更新并等待 healthy
+docker compose --env-file .env up -d --wait
+```
+
+- 产物：`$BACKUP_DIR/pre_release/<UTC 时间戳>/`
+  - `geozone_<TS>.dump`（`pg_dump -Fc` 全库备份）
+  - `rustfs_<TS>.tar.gz`（RustFS 容器 `/data` 数据目录归档）
+  - `SHA256SUMS`（以上两份文件的校验和，`sha256sum -c SHA256SUMS` 自校验）
+  - `manifest.txt`（git 分支/commit、迁移前 `alembic` revision、compose 镜像、恢复演练结果）
+  - `$BACKUP_DIR/pre_release/LATEST` 记录最近一次成功快照的时间戳
+- 恢复演练：默认创建临时库 `geozone_restore_check_<ts>`，执行 `pg_restore --exit-on-error` 并比对 public 表数量与 alembic revision 后删除临时库；`--skip-restore-drill` 可跳过（仅紧急情况，不推荐）。
+- 失败语义：任一步失败非零退出并写 `FAILED` 标记，不更新 `LATEST`；成功会清理容器内 `/tmp` 临时文件。发布前快照不参与每日备份自动清理，按需手工清理。
+- 环境变量：`BACKUP_DIR`（默认 `<仓库根>/backups`）、`ENV_FILE`（默认 `geozone-backend/.env`）、`KEEP_RESTORE_CHECK_DB=1`（保留演练临时库排障）。
+- 数据回滚（先停写，确认目标环境后执行）：
+
+```bash
+cd geozone-backend
+SNAP=../backups/pre_release/<TS>   # 或 $BACKUP_DIR/pre_release/<TS>
+docker compose --env-file .env stop api proxy
+docker compose --env-file .env exec -T db sh -c 'dropdb -U "$POSTGRES_USER" --force --if-exists "$POSTGRES_DB" && createdb -U "$POSTGRES_USER" "$POSTGRES_DB"'
+docker compose --env-file .env exec -T db sh -c 'pg_restore -U "$POSTGRES_USER" -d "$POSTGRES_DB" --exit-on-error' < "$SNAP/geozone_<TS>.dump"
+# RustFS 数据卷恢复（会清空 geozone_storagedata 后解压快照）：
+docker compose --env-file .env stop storage
+docker run --rm -v geozone_storagedata:/data -v "$(cd "$SNAP" && pwd)":/backup:ro rustfs/rustfs:latest \
+  sh -c 'rm -rf /data/* /data/.[!.]* 2>/dev/null; tar -xzf /backup/rustfs_<TS>.tar.gz -C /data'
+docker compose --env-file .env start storage api proxy
+```
+
 ## 目录结构
 
 见详细设计 4.1 / 9.5：`app/{core,api,models,schemas,services,repositories,spatial,navigation,utils,tasks}`；`migrations/`（Alembic）；`tests/`。
