@@ -561,12 +561,25 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 | 参数 | 说明 |
 |---|---|
-| q | 关键词（名称/标签，pg_trgm） |
-| scope | mine / workspace / public（默认 mine+workspace） |
+| q | 关键词（最长 128；名称 pg_trgm 相似/模糊匹配 + 标签模糊匹配） |
+| scope | mine / workspace / public（默认 mine+workspace；可逗号组合如 `mine,public`） |
 | type | 对象类型 code |
-| bbox | 空间过滤 |
-| attrs | 自定义字段过滤 `key:op:value`（仅 text/enum/number/datetime，详见附录 B） |
-| page / page_size | |
+| bbox | 空间过滤 `minLng,minLat,maxLng,maxLat`（WGS84） |
+| attrs | 自定义字段过滤 `key:op:value`，可重复传参（最多 20 个），算子见下 |
+| page / page_size | 分页（page_size ≤ 100） |
+
+**范围语义（SQL 层过滤，软删项目/对象不返回）：**
+- `mine`：我创建的对象（owner_id = 我）；
+- `workspace`：我可访问项目（我所属工作空间内、我创建或经项目 ACL 授权）内的对象，以及对我/我所属空间/公开显式授权的对象、区域、图层；
+- `public`：`visibility=public` 且 `status=published` 的对象（含他人项目）。
+
+**attrs 过滤：** `key:op:value`（按前两个冒号切分，值内可含冒号，如 ISO 时间）；键须匹配 `^[a-z][a-z0-9_]{0,31}$`：
+- `eq`：相等（数值按数值比较；`enum_multi` 数组包含该值即命中）
+- `in`：`key:in:a,b,c`（字符串/数值相等，或 `enum_multi` 包含任一值）
+- `like`：文本模糊匹配
+- `gt` / `lt` / `gte` / `lte`：过滤值为数值时仅匹配 number 字段并按数值比较，否则按文本字典序比较（如 ISO 日期时间）
+- `between`：闭区间 `key:between:低值,高值`
+- 未定义/未赋值字段不命中；非法格式、未知算子、上下界倒置返回 422 `VALIDATION_ERROR`。
 
 **200：**
 
@@ -575,8 +588,10 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
   "context": { "project": "我的村庄", "region": "东区", "building": null, "floor": null },
   "geometry": { … }, "score": 0.87 } ], "page": 1, "page_size": 20, "total": 8 }
 ```
+- `object_type` 为对象类型 code；`geometry` 为 WGS84 GeoJSON（室内对象为锚定派生几何；无几何为 null）；`context.region/building/floor` 在被软删时可能为 null。
+- `score`：有 q 时为名称/标签 pg_trgm 相似度最大值（0~1），无 q 时为 1.0；有 q 按 score 降序、否则按 updated_at 降序。
 
-（自定义字段检索范围限定见详细设计/概要设计 9.9。）
+**错误：** `VALIDATION_ERROR`（scope/bbox/attrs/page 非法）、`UNAUTHORIZED`。
 
 ---
 
@@ -593,7 +608,10 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 }
 ```
 
-origin/destination 支持 `object`（含室内 Space/POI）或 `coord`（WGS84）或 `{ "floor_id", "x", "y" }`。
+`origin` / `destination` 支持三种端点（`kind` 可省略，按字段推断）：
+- `{ "kind": "object", "object_id": "…" }`：室外对象或室内 Space/Door/其他室内对象（需对该对象有 view 权限）；
+- `{ "kind": "coord", "lat": 31.2, "lng": 121.4 }`：WGS84 坐标；
+- `{ "kind": "floor", "floor_id": "…", "x": 1.0, "y": 2.0 }`：楼层本地米制坐标（需对该楼层所属建筑有 view 权限）。
 
 **200：**
 
@@ -601,34 +619,46 @@ origin/destination 支持 `object`（含室内 Space/POI）或 `coord`（WGS84�
 {
   "distance_m": 512.4,
   "steps": [
-    { "kind": "outdoor", "geometry": { … } },
+    { "kind": "outdoor", "geometry": { "type": "LineString", "coordinates": [[lng, lat], …] } },
     { "kind": "connector", "connector_type": "elevator", "from_level": 1, "to_level": 3 },
-    { "kind": "indoor", "floor_id": "0197…", "local_geometry": { … } }
+    { "kind": "indoor", "floor_id": "0197…", "local_geometry": { "type": "LineString", "coordinates": [[x, y], …] } }
   ],
   "warnings": [ "部分道路未经核实" ]
 }
 ```
+- `steps` 按行进方向合并连续同楼层室内段 / 同室外段；`outdoor` 为 WGS84 LineString，`indoor` 为该楼层本地坐标 LineString，`connector` 的 `from_level/to_level` 与行进方向一致。
+- `distance_m` 为各段成本之和（米，保留 1 位小数）：室内外默认距离；连接器竖向高差系数 楼梯 1.5 / 坡道 1.25 / 扶梯 1.1 / 电梯 1.0。
+- 规划规则：同层经 `connections`（is_open）与 `doors`（opening_status ≠ closed）通行；跨层仅经 `connectors`（is_open；`bidirectional=false` 按 positions 顺序单向）；`accessible_only=true` 仅使用 `accessible=true` 的连接器；`travel_mode=vehicle` 仅使用 `access_mode` 为 vehicle/both（或未设置）的道路及 elevator/ramp 连接器；仅 `verified_status` 非 unverified 或 `status=published` 的道路参与默认规划（存在被排除的未核实道路时返回 `warnings`）；室外端点/建筑入口吸附 500m 内最近道路点（落在道路内部按单行方向拆边）；`is_entrance=true` 且未关闭的门经楼层锚定投影为 WGS84 衔接室内外；室内自定义对象/楼层坐标接入同层最近节点。
+- 规划成功自动写入一条导航历史（请求快照 + `result_summary: {distance_m, step_count}`；写失败不阻塞响应）。
 
-**错误：** `ROUTE_NOT_FOUND`（404）、`ROUTE_NO_ACCESSIBLE_PATH`（accessible_only 无可达路径）。
-规划语义（图构建/成本/失效）见详细设计 4.5。
+**错误：** `ROUTE_NOT_FOUND`（404，无可行路径或无路可依）、`ROUTE_NO_ACCESSIBLE_PATH`（422，`accessible_only=true` 存在普通路径但无无障碍路径）、`VALIDATION_ERROR`（端点格式非法）、`FORBIDDEN`（无权访问端点对象/建筑）。规划语义（图构建/成本/失效）见详细设计 4.5 与差异登记 #15。
 
 ### 12.2 用户手绘路线：GET/POST /api/v1/projects/{project_id}/routes；PATCH/DELETE /api/v1/routes/{route_id}
 
-请求：`{ "name", "travel_mode", "points": [{"lat","lng","floor_id"?}] }`；`is_navigable` 恒为 false 由服务端控制。
+- `GET`（项目 view）：返回项目未删除路线数组（按 created_at 降序），元素为 **RouteOut**：`{ "id", "project_id", "name", "travel_mode", "points": [{"lat","lng","floor_id"?}], "is_navigable": false, "created_by", "created_at", "updated_at" }`。
+- `POST`（项目 edit）→ **201 RouteOut**：`{ "name", "travel_mode": "foot|vehicle", "points": [{"lat","lng","floor_id"?}] }`；`points` 2~5000 个点，`floor_id` 若提供须为该项目的未删除楼层。
+- `PATCH`（项目 edit）：可改 `name` / `travel_mode` / `points`（任选，结构同 POST）→ 200 RouteOut；`is_navigable` 恒为 false 由服务端控制（请求中携带忽略）。
+- `DELETE`（项目 edit）→ **204**（软删）；再次操作 404。
+
+**错误：** `NOT_FOUND`、`FORBIDDEN`、`VALIDATION_ERROR`。
 
 ### 12.3 GET /api/v1/navigation/history（认证，分页）— 我的导航记录
 
-**200 items[]：** `{ "id", "request": {…}, "result_summary": { "distance_m": 512 }, "created_at" }`。每次 12.1 规划成功自动落一条记录（详细设计 4.5）。
+查询：`page` / `page_size`（≤100）。
+
+**200：** `{ "items": [ { "id", "request": { "origin", "destination", "travel_mode", "accessible_only" }, "result_summary": { "distance_m": 512.4, "step_count": 3 }, "created_at" } ], "page", "page_size", "total" }`，按 created_at 降序。每次 12.1 规划成功自动落一条记录（详细设计 4.5）。
 
 ### 12.4 DELETE /api/v1/navigation/history/{history_id}（本人）→ 204
+
+- 不存在 404 `NOT_FOUND`；尝试删除他人记录 403 `FORBIDDEN`。
 
 ---
 
 ## 13. 收藏
 
-- `GET /api/v1/favorites?target_type=`（分页，含目标摘要；target_type：object/route/region，对应概要"收藏地点、常用地址和收藏路线"）
-- `POST /api/v1/favorites`：`{ "target_type": "object|route|region", "target_id": "…" }` → **201** / 重复返回 200（幂等）
-- `DELETE /api/v1/favorites/{target_type}/{target_id}` → **204**
+- `GET /api/v1/favorites?target_type=&page=&page_size=`（分页信封）：`items[] = { "target_type", "target_id", "created_at", "summary": {…}|null }`，按 created_at 降序。`target_type` 可选 `object/route/region`（非法值 422）。`summary` 目标摘要：object → `{id,name,project_id,floor_id}`；route → `{id,name,travel_mode,project_id}`；region → `{id,name,project_id}`；目标已删除或当前用户已无权访问时为 null（收藏保留且计入 total）。
+- `POST /api/v1/favorites`：`{ "target_type": "object|route|region", "target_id": "…" }` → **201** 新建 / 重复收藏幂等返回 **200**（同一记录）。目标不存在 404 `NOT_FOUND`；无权查看目标 403 `FORBIDDEN`。
+- `DELETE /api/v1/favorites/{target_type}/{target_id}` → **204**（幂等：未收藏也返回 204；仅删除当前用户自己的收藏；非法 target_type 422）。
 
 ---
 

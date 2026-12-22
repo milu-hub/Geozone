@@ -181,6 +181,7 @@ class AccountFactory:
             f"UPDATE regions SET parent_id = NULL WHERE project_id IN ({pids})",
             f"DELETE FROM regions WHERE project_id IN ({pids})",
             f"DELETE FROM map_versions WHERE project_id IN ({pids}) OR created_by IN ({uid_list})",
+            f"DELETE FROM routes WHERE project_id IN ({pids}) OR created_by IN ({uid_list})",
             f"DELETE FROM map_templates WHERE source_project_id IN ({pids}) OR "
             f"created_by IN ({uid_list})",
             f"DELETE FROM map_projects WHERE id IN ({pids})",

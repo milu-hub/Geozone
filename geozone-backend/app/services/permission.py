@@ -66,6 +66,16 @@ class PermissionService:
         return roles
 
     @staticmethod
+    def accessible_project_ids(db: Session, user_id: uuid.UUID) -> list[uuid.UUID]:
+        """用户可访问的项目 ID（工作空间成员/创建者/显式 ACL），搜索与导航范围过滤复用。"""
+        workspace_roles = PermissionService.user_workspace_roles(db, user_id)
+        workspace_ids = list(workspace_roles)
+        acl_project_ids = PermissionRepository.project_ids_shared_with_user(
+            db, user_id, workspace_ids
+        )
+        return ProjectRepository.accessible_ids(db, user_id, workspace_ids, acl_project_ids)
+
+    @staticmethod
     def require_workspace(
         db: Session,
         workspace_id: uuid.UUID,

@@ -68,6 +68,27 @@ class ProjectRepository:
         return list(rows), total
 
     @staticmethod
+    def accessible_ids(
+        db: Session,
+        user_id: uuid.UUID,
+        workspace_ids: list[uuid.UUID],
+        acl_project_ids: list[uuid.UUID],
+    ) -> list[uuid.UUID]:
+        """用户可访问的项目 ID 集合（创建者 / 所属空间 / 显式 ACL 授权）。"""
+        access = [MapProject.created_by == user_id]
+        if workspace_ids:
+            access.append(MapProject.workspace_id.in_(workspace_ids))
+        if acl_project_ids:
+            access.append(MapProject.id.in_(acl_project_ids))
+        rows = db.scalars(
+            select(MapProject.id).where(
+                MapProject.deleted_at.is_(None),
+                or_(*access),
+            )
+        ).all()
+        return list(rows)
+
+    @staticmethod
     def count_objects_by_project(
         db: Session, project_ids: list[uuid.UUID]
     ) -> dict[uuid.UUID, int]:
