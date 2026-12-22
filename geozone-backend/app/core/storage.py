@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import io
 import logging
 from datetime import timedelta
 
@@ -73,6 +74,31 @@ def stat_object_size(object_key: str) -> int | None:
         raise
     size = getattr(stat, "size", None)
     return int(size) if size is not None else None
+
+
+def put_bytes(
+    object_key: str, data: bytes, content_type: str = "application/octet-stream"
+) -> None:
+    """服务端写入对象（导入导出产物等，接口 15.x）。"""
+    settings = get_settings()
+    get_storage_client().put_object(
+        settings.s3_bucket,
+        object_key,
+        io.BytesIO(data),
+        len(data),
+        content_type=content_type,
+    )
+
+
+def get_object_bytes(object_key: str) -> bytes:
+    """服务端读取对象内容（导入文件解析等，接口 15.x）；对象不存在抛 S3Error。"""
+    settings = get_settings()
+    response = get_storage_client().get_object(settings.s3_bucket, object_key)
+    try:
+        return response.read()
+    finally:
+        response.close()
+        response.release_conn()
 
 
 def ensure_bucket() -> bool:

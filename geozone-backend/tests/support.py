@@ -80,6 +80,7 @@ class AccountFactory:
 
     def cleanup(self) -> None:
         attachment_files: list[str] = []
+        export_prefixes: list[str] = []
         with engine.begin() as conn:
             uids: list[Any] = []
             for username in self.usernames:
@@ -92,6 +93,18 @@ class AccountFactory:
             if uids:
                 params = {f"u{i}": uid for i, uid in enumerate(uids)}
                 uid_list = ", ".join(f":u{i}" for i in range(len(uids)))
+                pids = [
+                    str(row[0])
+                    for row in conn.execute(
+                        text(
+                            "SELECT id FROM map_projects WHERE created_by IN "
+                            f"({uid_list}) OR workspace_id IN "
+                            f"(SELECT id FROM workspaces WHERE owner_id IN ({uid_list}))"
+                        ),
+                        params,
+                    ).all()
+                ]
+                export_prefixes = [f"exports/{pid}/" for pid in pids]
                 self._delete_projects(conn, uid_list, params)
                 attachment_files = [
                     str(row[0])
@@ -170,7 +183,7 @@ class AccountFactory:
         except Exception:  # noqa: BLE001 - 清理失败不影响测试结论
             pass
 
-        if attachment_files:
+        if attachment_files or export_prefixes:
             try:
                 from app.core.config import get_settings
                 from app.core.storage import get_storage_client
@@ -181,6 +194,14 @@ class AccountFactory:
                     try:
                         client.remove_object(settings.s3_bucket, key)
                     except Exception:  # noqa: BLE001 - 单个对象清理失败忽略
+                        pass
+                for prefix in export_prefixes:
+                    try:
+                        for obj in client.list_objects(
+                            settings.s3_bucket, prefix=prefix, recursive=True
+                        ):
+                            client.remove_object(settings.s3_bucket, obj.object_name)
+                    except Exception:  # noqa: BLE001 - 前缀清理失败忽略
                         pass
             except Exception:  # noqa: BLE001 - 存储不可用不影响测试结论
                 pass

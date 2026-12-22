@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import uuid
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -23,9 +22,9 @@ from app.core.exceptions import (
     LevelIndexDuplicated,
     NotFound,
     ObjectVersionConflict,
+    ResourceUnavailable,
     ValidationFailed,
 )
-from app.core.redis import cache_set, task_key
 from app.models.attachment import Attachment
 from app.models.base import new_uuid
 from app.models.enums import EditAction, ObjectStatus, PermissionLevel
@@ -68,6 +67,7 @@ from app.services.object import ObjectService
 from app.services.object_snapshot import build_snapshot
 from app.services.permission import PermissionService
 from app.services.platform_types import ensure_platform_type
+from app.services.task import build_task_state, read_task_state, write_task_state
 from app.spatial.anchor import affine_params, local_to_wgs84
 from app.spatial.geometry import geojson_to_wkt
 
@@ -506,19 +506,18 @@ class FloorService:
         floor.updated_at = datetime.now(UTC)
         task_id = str(new_uuid())
         db.commit()
-        cache_set(
-            task_key(task_id),
-            json.dumps(
-                {
-                    "id": task_id,
-                    "type": "floor_reanchor",
-                    "floor_id": str(floor_id),
-                    "status": "queued",
-                }
-            ),
-            86400,
+        state = build_task_state(
+            task_id,
+            kind="floor_reanchor",
+            user_id=user.id,
+            project_id=project.id,
+            extra={"floor_id": str(floor_id)},
         )
-        background_tasks.add_task(recompute_floor_geoms, str(floor_id), task_id)
+        if not write_task_state(task_id, state):
+            raise ResourceUnavailable("任务状态存储暂不可用")
+        background_tasks.add_task(
+            recompute_floor_geoms, str(floor_id), task_id, str(user.id), str(project.id)
+        )
         return TaskAcceptedOut(task_id=task_id)
 
     @staticmethod
@@ -552,18 +551,24 @@ class FloorService:
         db.commit()
 
 
-def recompute_floor_geoms(floor_id: str, task_id: str) -> None:
+def recompute_floor_geoms(
+    floor_id: str, task_id: str, user_id: str, project_id: str
+) -> None:
     """后台任务（9.5）：楼层锚定变更后重算该层对象的派生 WGS84 geom（不改 version）。"""
     db = SessionLocal()
-    result_payload: dict[str, Any] = {
-        "id": task_id,
-        "type": "floor_reanchor",
-        "floor_id": floor_id,
-    }
+    state = read_task_state(task_id) or build_task_state(
+        task_id,
+        kind="floor_reanchor",
+        user_id=user_id,
+        project_id=project_id,
+        extra={"floor_id": floor_id},
+    )
+    state.update(status="running", progress=10, error=None)
+    write_task_state(task_id, state)
     try:
         floor = FloorRepository.get(db, uuid.UUID(floor_id))
         if floor is None:
-            result_payload.update(status="done", result={"updated": 0})
+            state.update(status="done", progress=100, result={"updated": 0}, error=None)
             return
         objects = db.scalars(
             select(MapObject).where(
@@ -577,13 +582,17 @@ def recompute_floor_geoms(floor_id: str, task_id: str) -> None:
             transformed = local_to_wgs84(floor.anchor, local_shape)
             obj.geom = WKTElement(transformed.wkt, srid=4326)
         db.commit()
-        result_payload.update(status="done", result={"updated": len(objects)})
+        state.update(
+            status="done", progress=100, result={"updated": len(objects)}, error=None
+        )
     except Exception:  # noqa: BLE001 - 后台任务不向调用方抛错
         db.rollback()
-        result_payload.update(status="failed")
+        state.update(
+            status="failed", progress=100, result=None, error="楼层锚定重算失败"
+        )
     finally:
         db.close()
-        cache_set(task_key(task_id), json.dumps(result_payload), 86400)
+        write_task_state(task_id, state)
 
 
 # ---------------------------------------------------------------------------

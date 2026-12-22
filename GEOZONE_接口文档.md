@@ -700,20 +700,60 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 
 ## 15. 数据导入导出（异步任务）
 
+所有任务状态写入 Redis（key `gz:{env}:task:pub:{task_id}`，TTL 24h），通过 15.3 查询；仅任务发起者可查询。导出产物存放对象存储，15.3 每次查询时现签 10 分钟下载 URL。
+
 ### 15.1 POST /api/v1/projects/{project_id}/exports（edit）
 
-请求：`{ "format": "geojson", "include": ["objects", "floors", "connectors"], "region_id"? }` → **202：** `{ "task_id": "…" }`。
+请求：`{ "format": "geojson|gpx"（默认 geojson）, "include": ["objects","floors","connectors"]（省略/空=全选）, "region_id"? }` → **202：** `{ "task_id": "…" }`。
 
-> **离线包**：指定 `region_id` 按区域导出，产物含 GeoJSON 数据与附件清单，供客户端离线编辑与同步使用（概要 9.8）。
+- `region_id`：按区域导出——导出该区域及其子孙区域内（`region_id` 命中）或与区域几何相交的对象；相关楼层/连接器随之导出。
+- `include`：`objects`（对象 Feature）、`floors`（导出对象中建筑下的楼层）、`connectors`（相关跨层连接器）；未选中的段不出现在导出文件中。
+- **GeoJSON 产物**（`download_url` 返回 UTF-8 JSON）：
+
+```json
+{
+  "type": "FeatureCollection",
+  "geozone_export": "1.0",
+  "metadata": { "project_id", "project_name", "exported_at", "format": "geojson",
+                "include": ["objects","floors","connectors"], "region_id": null,
+                "counts": { "objects": 7, "floors": 2, "connectors": 1, "attachments": 1 } },
+  "features": [ { "type": "Feature", "id": "对象ID", "geometry": { GeoJSON WGS84|null },
+                  "properties": { "object_type": "code", "name", "description", "layer_id", "region_id",
+                                  "parent_id", "floor_id", "tags", "style", "custom_attributes",
+                                  "visibility", "status", "version", "owner_id", "created_at", "updated_at",
+                                  "local_geometry": { GeoJSON 米制|null }, "professional": { … }|null } } ],
+  "object_types": [ { "code", "name", "icon", "geometry_kind", "is_system", "attributes": [ … ] } ],
+  "layers": [ { "id", "name", "order_index", "default_visible", "style" } ],
+  "floors": [ { "id", "building_id", "name", "level_index", "plane_size", "height_m", "anchor", "base_attachment_id", "version", "created_at", "updated_at" } ],
+  "connectors": [ { "object_id", "building_id", "name", "connector_type", "floor_ids", "positions", "from_pos", "to_pos",
+                    "bidirectional", "is_open", "accessible", "access_restriction", "verified_status" } ],
+  "attachments": [ { "id", "kind", "filename", "mime", "size_bytes", "width", "height", "checksum", "created_at" } ]
+}
+```
+  - 室内对象 `geometry` 为锚定派生 WGS84 几何，`local_geometry` 为编辑真值；`floors`/`connectors` 段仅在对应 `include` 时出现。
+  - `attachments` 为附件清单（被导出对象的自定义字段/楼层底图引用的现存附件元数据；文件不随导出包传输，下载用 14.3）。
+- **GPX 产物**（`format=gpx`，GPX 1.1）：仅点（`<wpt>`）与线（`<trk>`），面及其他几何跳过，不导出 floors/connectors 段；`result.objects` 为实际写入的 wpt+trk 数。
+- **错误：** 项目/区域不存在 404；`format`/`include` 非法 422 `VALIDATION_ERROR`；权限不足 403。任务失败（如对象存储不可用）→ `status=failed` + `error`。
 
 ### 15.2 POST /api/v1/projects/{project_id}/imports（edit）
 
-请求：`{ "format": "geojson", "attachment_id": "0198…" }` → **202**（BackgroundTasks，语义与降级见详细设计 4.6）。
+请求：`{ "format": "geojson", "attachment_id": "0198…" }` → **202：** `{ "task_id": "…" }`（BackgroundTasks，语义与降级见详细设计 4.6）。
+
+- 仅支持本服务 15.1 导出的 `geojson`；`attachment_id` 必须为当前用户自己的附件（他人附件 403 `FORBIDDEN`；不存在 404 `NOT_FOUND`；格式非法 422 `VALIDATION_ERROR`）。
+- 导入语义（以新增方式写入目标项目，不覆盖已有对象）：
+  - 对象统一生成新 ID；`parent_id`、室内 `floor_id`、门引用的空间 ID 在本批次内按旧 ID 重映射；`layer_id` 按图层 `name` 匹配目标项目已有图层，不存在则创建；`region_id` 仅当目标项目存在同 ID 区域时保留，否则置空；
+  - 对象类型按 `code` 解析：平台预置类型（building/space/door/connector）> 目标项目已有类型 > 全局平台类型 > 按导出包 `object_types` 定义在目标项目创建（含字段定义）；
+  - 楼层按 `floors` 段为已导入建筑创建（新 ID；`base_attachment_id` 置空）；连接器按 `connectors` 段重建（建筑/楼层序号重映射）；附件文件不传输；
+  - 逐条容错：单条对象/楼层/连接器失败计入结果 `errors`（最多返回 100 条，`errors_count` 为总数），其余继续导入；顶层非 JSON/非导出包/附件文件不存在 → 任务 `failed` 且 `error` 说明原因。
 
 ### 15.3 GET /api/v1/tasks/{task_id}（发起者）
 
-**200：** `{ "task_id", "kind", "status": "pending|running|done|failed", "progress": 40, "result": { "download_url": "…" }, "error": null }`
-**错误：** `TASK_NOT_FOUND`（404）。
+**200：** `{ "task_id", "kind": "export|import|floor_reanchor", "status": "pending|running|done|failed", "progress": 0~100, "result": {…}|null, "error": null|string }`
+
+- 仅任务发起者可查询；不存在或非发起者统一 404 `TASK_NOT_FOUND`；任务状态保留 24h。
+- 导出完成 `result`：`{ "download_url", "expires_in": 600, "format", "bytes", "objects", "floors", "connectors", "attachments" }`（`download_url` 每次查询现签，10 分钟有效；签发失败 503 `RESOURCE_UNAVAILABLE`）。
+- 导入完成 `result`：`{ "objects", "floors", "connectors", "object_types_created", "layers_created", "errors": [{…}], "errors_count" }`。
+- 失败时 `result=null`、`error` 为可读原因；9.5 楼层锚定任务同样通过本接口查询（`kind=floor_reanchor`，`result={"updated": n}`）。
 
 > 导出边界遵循概要设计 7：GeoJSON 基础格式 + 平台扩展结构（floors/connectors 单独 JSON 段）；GPX 仅点与线。
 

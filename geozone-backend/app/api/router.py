@@ -5,6 +5,7 @@ from fastapi import APIRouter
 from app.api.attachments import router as attachments_router
 from app.api.auth import router as auth_router
 from app.api.favorites import router as favorites_router
+from app.api.importexport import router as importexport_router
 from app.api.indoor import router as indoor_router
 from app.api.layers import router as layers_router
 from app.api.navigation import router as navigation_router
@@ -38,5 +39,6 @@ api_router.include_router(search_router)
 api_router.include_router(navigation_router)
 api_router.include_router(favorites_router)
 api_router.include_router(attachments_router)
+api_router.include_router(importexport_router)
 
-# 后续步骤接入：importexport / permissions / contributions
+# 后续步骤接入：permissions / contributions
