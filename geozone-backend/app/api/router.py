@@ -2,11 +2,17 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
+from app.api.auth import router as auth_router
 from app.api.system import version_router
+from app.api.users import router as users_router
+from app.api.workspaces import router as workspaces_router
 
 api_router = APIRouter()
 api_router.include_router(version_router)
+api_router.include_router(auth_router)
+api_router.include_router(users_router)
+api_router.include_router(workspaces_router)
 
-# 后续步骤接入：auth / users / projects(workspaces) / regions / layers /
+# 后续步骤接入：projects / regions / layers /
 # object-types / objects / indoor / search / navigation / favorites /
 # attachments / importexport / permissions / contributions / threads

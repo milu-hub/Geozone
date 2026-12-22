@@ -54,6 +54,15 @@ class RefreshTokenRepository:
         return db.scalar(select(RefreshToken).where(RefreshToken.token_hash == token_hash))
 
     @staticmethod
+    def get_by_hash_for_update(db: Session, token_hash: str) -> RefreshToken | None:
+        """刷新时加行锁，避免并发刷新同一 token 造成竞态轮换。"""
+        return db.scalar(
+            select(RefreshToken)
+            .where(RefreshToken.token_hash == token_hash)
+            .with_for_update()
+        )
+
+    @staticmethod
     def revoke(token: RefreshToken, when: datetime) -> None:
         token.revoked_at = when
 

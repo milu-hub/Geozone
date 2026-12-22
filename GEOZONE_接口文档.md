@@ -170,7 +170,8 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 ### 4.9 GET /api/v1/workspaces — 我的空间列表（认证）
 
-**200 items[]：** `{ "id", "name", "type": "personal|team", "role": "owner|editor|viewer", "member_count", "created_at" }`（个人空间注册时自动创建）。
+查询：`?page=&page_size=`（分页信封见 1.4）。
+**200：** `{ "items": [ { "id", "name", "type": "personal|team", "role": "owner|editor|viewer", "member_count", "created_at" } ], "page", "page_size", "total" }`（个人空间注册时自动创建）。
 
 ### 4.10 POST /api/v1/workspaces — 创建团队空间（认证）
 
@@ -178,13 +179,13 @@ HTTP 状态码：400 参数错误 / 401 未认证 / 403 无权限 / 404 不存�
 
 ### 4.11 GET/POST /api/v1/workspaces/{workspace_id}/members — 成员管理
 
-- GET（本空间成员）：`[{ "user_id", "username", "nickname", "role", "created_at" }]`
-- POST（owner）：`{ "username_or_email", "role": "editor|viewer" }` → **201**；**错误：** `GRANTEE_NOT_FOUND`（用户不存在）、`PERMISSION_REDUNDANT`（已是成员）。
+- GET（本空间成员，`?page=&page_size=`）：分页信封，`items[]` 为 `{ "user_id", "username", "nickname", "role", "created_at" }`（个人空间返回所有者本人）。
+- POST（owner，仅团队空间）：`{ "username_or_email", "role": "editor|viewer" }` → **201**：成员对象；**错误：** `GRANTEE_NOT_FOUND`（用户不存在）、`PERMISSION_REDUNDANT`（已是成员）、`VALIDATION_ERROR`（个人空间不支持成员管理）。
 
 ### 4.12 PATCH/DELETE /api/v1/workspaces/{workspace_id}/members/{user_id}（owner）
 
-- PATCH：`{ "role": "editor|viewer" }`（owner 角色不可降级自己）
-- DELETE → **204**（移除成员；其已授权 ACL 同步失效，缓存按 6.2 规则清除）。
+- PATCH：`{ "role": "editor|viewer" }` → **200**：更新后的成员对象（owner 角色不可降级/变更，422 `VALIDATION_ERROR`）
+- DELETE → **204**（移除成员；其已授权 ACL 同步失效，缓存按 6.2 规则清除；owner 不可移除，422 `VALIDATION_ERROR`）
 
 ---
 

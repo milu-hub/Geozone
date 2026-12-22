@@ -81,6 +81,11 @@ def login_rate_key(ip: str) -> str:
     return make_key("rate", "login", f"ip:{ip}")
 
 
+def login_fail_key(login: str) -> str:
+    """登录失败计数（rate:login:fail:{account}），连续 5 次锁定 10 分钟（详细设计 7.1）。"""
+    return make_key("rate", "login", f"fail:{login}")
+
+
 def user_rate_key(user_id: str, bucket: str = "global") -> str:
     """用户级限流（rate:u:{uid}:{bucket}）。"""
     return make_key("rate", user_scope(user_id), bucket)
@@ -131,3 +136,15 @@ def cache_delete(*keys: str) -> int:
         return int(get_redis_client().delete(*keys))
     except RedisError:
         return 0
+
+
+def cache_incr(key: str, ttl_seconds: int) -> int | None:
+    """计数 +1，首次创建时设置 TTL；Redis 不可用返回 None（降级语义由调用方决定）。"""
+    try:
+        client = get_redis_client()
+        value = int(client.incr(key))
+        if value == 1:
+            client.expire(key, ttl_seconds)
+        return int(value)
+    except RedisError:
+        return None
