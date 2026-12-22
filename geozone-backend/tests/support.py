@@ -79,6 +79,7 @@ class AccountFactory:
         return {"Authorization": f"Bearer {account['tokens']['access_token']}"}
 
     def cleanup(self) -> None:
+        attachment_files: list[str] = []
         with engine.begin() as conn:
             uids: list[Any] = []
             for username in self.usernames:
@@ -92,6 +93,27 @@ class AccountFactory:
                 params = {f"u{i}": uid for i, uid in enumerate(uids)}
                 uid_list = ", ".join(f":u{i}" for i in range(len(uids)))
                 self._delete_projects(conn, uid_list, params)
+                attachment_files = [
+                    str(row[0])
+                    for row in conn.execute(
+                        text(f"SELECT file_key FROM attachments WHERE owner_id IN ({uid_list})"),
+                        params,
+                    ).all()
+                ]
+                conn.execute(
+                    text(f"UPDATE users SET avatar_attachment_id = NULL WHERE id IN ({uid_list})"),
+                    params,
+                )
+                conn.execute(
+                    text(
+                        "UPDATE floors SET base_attachment_id = NULL WHERE base_attachment_id IN "
+                        f"(SELECT id FROM attachments WHERE owner_id IN ({uid_list}))"
+                    ),
+                    params,
+                )
+                conn.execute(
+                    text(f"DELETE FROM attachments WHERE owner_id IN ({uid_list})"), params
+                )
                 conn.execute(
                     text(f"DELETE FROM permissions WHERE created_by IN ({uid_list})"), params
                 )
@@ -147,6 +169,21 @@ class AccountFactory:
                     redis.delete(key)
         except Exception:  # noqa: BLE001 - 清理失败不影响测试结论
             pass
+
+        if attachment_files:
+            try:
+                from app.core.config import get_settings
+                from app.core.storage import get_storage_client
+
+                settings = get_settings()
+                client = get_storage_client()
+                for key in attachment_files:
+                    try:
+                        client.remove_object(settings.s3_bucket, key)
+                    except Exception:  # noqa: BLE001 - 单个对象清理失败忽略
+                        pass
+            except Exception:  # noqa: BLE001 - 存储不可用不影响测试结论
+                pass
 
     @staticmethod
     def _delete_projects(conn: Any, uid_list: str, params: dict[str, Any]) -> None:

@@ -667,16 +667,34 @@ connector 的专业数据走 10.5/10.6 专门接口，不经 professional。
 ### 14.1 POST /api/v1/attachments/presign — 申请上传（认证）
 
 请求：`{ "kind": "image|file|floor_plan", "filename", "mime", "size_bytes" }`
+- `filename`：≤255 字符，去首尾空白；禁止路径分隔符（`/`、`\`）、控制字符、`.`、`..`。
+- `mime`：去参数并转小写后比对白名单：`image/jpeg`、`image/png`、`image/webp`、`application/pdf`、`application/geo+json`、`application/gpx+xml`。
+- `size_bytes`：1 ~ 20MB（20971520）。
+- 服务端生成 `file_key = attachments/{yyyy}/{attachment_id}/{filename}` 并写入附件元数据（未确认也可稍后 confirm）。
+
 **201：** `{ "attachment_id": "0198…", "upload_url": "https://files…/…X-Amz-Signature=…", "expires_in": 900 }`
-**错误：** `MIME_NOT_ALLOWED`（415）、`FILE_TOO_LARGE`（413，>20MB）。
+`upload_url` 为 S3 预签名 PUT URL（15 分钟有效，客户端直传对象存储）。
+
+**错误：** `MIME_NOT_ALLOWED`（415，details 含 allowed）、`FILE_TOO_LARGE`（413，>20MB，details 含 max_bytes/size_bytes）、`VALIDATION_ERROR`（422）、`RESOURCE_UNAVAILABLE`（503，预签名失败且不落元数据）。
 
 ### 14.2 POST /api/v1/attachments/{attachment_id}/confirm — 确认上传（认证）
 
-服务端 HEAD 对象存储校验存在与大小 → **200：** 附件元数据。**错误：** `UPLOAD_NOT_FOUND`。
+- 仅附件属主可确认（他人 403 `FORBIDDEN`）；附件不存在 404 `NOT_FOUND`。
+- 服务端 HEAD 对象存储校验对象存在且大小等于声明 `size_bytes`；对象不存在或大小不一致 → 404 `UPLOAD_NOT_FOUND`（大小不符时 `details: {expected, actual}`）。
+- 重复确认幂等。
+
+**200：** 附件元数据 `{ "id", "kind", "filename", "mime", "size_bytes", "width", "height", "checksum", "created_at" }`（不暴露 `file_key`）。
+
+**错误：** `NOT_FOUND`、`FORBIDDEN`、`UPLOAD_NOT_FOUND`、`RESOURCE_UNAVAILABLE`（对象存储 HEAD 失败 503）。
 
 ### 14.3 GET /api/v1/attachments/{attachment_id}/url — 获取下载 URL（view 权限）
 
-**200：** `{ "download_url": "…", "expires_in": 600 }`（属主或资源 ACL 允许才发放，详细设计 5.7）。
+**200：** `{ "download_url": "…", "expires_in": 600 }`（10 分钟有效预签名 GET URL）。
+
+权限（view）：属主始终允许；非属主仅当附件被某资源引用且当前用户对该资源有 view 权限（详细设计 5.7）：
+- 楼层参考底图（`floors.base_attachment_id`）→ 该楼层所属建筑对象可 view；
+- 对象自定义字段（image/file 等）值包含附件 ID → 该对象可 view。
+否则 403 `FORBIDDEN`；附件不存在/已删除 404 `NOT_FOUND`；对象存储预签名失败 503 `RESOURCE_UNAVAILABLE`。
 
 ---
 
