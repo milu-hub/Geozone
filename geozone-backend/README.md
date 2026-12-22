@@ -38,6 +38,34 @@ uvicorn app.main:app --reload --port 8000
 
 要求本机 Python 3.14。
 
+## 每日备份（Cron，详细设计 8.3）
+
+宿主机 cron 每日 02:00 执行 `docker/daily_backup.sh`，备份 PostgreSQL 与 RustFS 桶对象并自动清理旧备份：
+
+```bash
+# crontab -e（路径按实际部署调整）
+0 2 * * * cd /opt/geozone && BACKUP_DIR=/var/backups/geozone geozone-backend/docker/daily_backup.sh >> /var/log/geozone-backup.log 2>&1
+```
+
+- 产物：`$BACKUP_DIR/daily/<UTC 时间戳>/{geozone_<TS>.dump, rustfs_<TS>.tar.gz, SHA256SUMS, manifest.txt}`，并更新 `$BACKUP_DIR/daily/LATEST`。
+- PG：容器内 `pg_dump -Fc` 后 `docker cp` 到宿主机（`pg_restore --list` 校验）；RustFS：经 api 容器内 S3 客户端流式打包桶对象（`docker/backup_rustfs.py`，脚本内部序列化为 tar.gz）。
+- 保留策略：`daily` 默认保留 7 天；每周日（或 `FORCE_WEEKLY=1`）额外 `cp -al` 一份到 `weekly/`，默认保留 28 天；仅清理符合时间戳命名且早于保留期的目录。
+- 环境变量：`BACKUP_DIR`、`ENV_FILE`、`KEEP_DAILY_DAYS`（默认 7）、`KEEP_WEEKLY_DAYS`（默认 28）、`FORCE_WEEKLY`（默认 0）。
+- 运行前提：`db` / `storage` / `api` 服务运行中（RustFS 对象备份复用 api 容器的 S3 客户端与依赖，不引入新工具依赖）。
+- 恢复提示：PG 可用 `pg_restore -d <db> geozone_<TS>.dump --exit-on-error`；RustFS 可解包 tar.gz 后经 S3 客户端/控制台上传回桶（按目录结构对应对象 key）。
+
+## 演示数据与端到端冒烟
+
+待 API 启动后运行种子脚本（密码由环境变量提供，不写入代码；已存在账号会用同一密码登录）：
+
+```bash
+DEMO_PASSWORD='DemoPass1234' python geozone-backend/scripts/seed_demo.py
+```
+
+脚本会创建演示项目、对象类型（农田/地点）、图层、区域、对象、收藏、手绘路线，并以贡献者提交一条 `add` 贡献；若 API 的 `REVIEWER_USERNAMES` 包含 `demo_reviewer`，会自动完成审核发布并输出 `published_object_id`，否则跳过审核并给出配置提示。
+
+CI：`.github/workflows/ci.yml`（push/PR 执行 ruff、mypy、空库迁移 + 最新迁移 downgrade/upgrade、初始化存储桶、pytest、`docker build`）。
+
 ## 公共贡献审核员
 
 环境变量 `REVIEWER_USERNAMES`（逗号分隔 username，默认空；compose 已注入 api）：仅这些账号可调用 `POST /api/v1/contributions/{id}/review` 并查看全部贡献；其他用户只能查看/提交/撤回自己的贡献。

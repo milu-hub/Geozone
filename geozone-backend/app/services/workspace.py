@@ -25,6 +25,7 @@ from app.schemas.workspace import (
     WorkspaceCreateRequest,
     WorkspaceOut,
 )
+from app.services.cache_invalidation import invalidate_workspace_permission_cache
 
 
 def _get_workspace(db: Session, workspace_id: uuid.UUID) -> Workspace:
@@ -176,6 +177,7 @@ class WorkspaceService:
         )
         WorkspaceMemberRepository.add(db, member)
         db.commit()
+        invalidate_workspace_permission_cache(workspace.id)
         return _member_out(member, target)
 
     @staticmethod
@@ -201,6 +203,7 @@ class WorkspaceService:
 
         member.role = payload.role
         db.commit()
+        invalidate_workspace_permission_cache(workspace.id)
         return _member_out(member, target)
 
     @staticmethod
@@ -222,5 +225,5 @@ class WorkspaceService:
 
         WorkspaceMemberRepository.delete(db, member)
         db.commit()
-        # 注：该成员在空间内已获授的 ACL 撤销与权限缓存失效，待 sharing/permissions
-        # 模块接入时在此同步（详细设计 6.2/接口 4.12）；当前尚无 ACL 数据。
+        # 成员移除后其工作空间角色失效，按空间清理权限结果缓存（详细设计 6.2 / 7.2）
+        invalidate_workspace_permission_cache(workspace.id)

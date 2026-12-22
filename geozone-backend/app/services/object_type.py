@@ -25,6 +25,7 @@ from app.schemas.object_type import (
     ObjectTypeUpdateRequest,
 )
 from app.services.permission import PermissionService
+from app.services.platform_types import ensure_platform_types
 
 _CODE_PATTERN = re.compile(r"^[a-zA-Z][a-zA-Z0-9_]{0,31}$")
 _KEY_PATTERN = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
@@ -90,6 +91,7 @@ class ObjectTypeService:
 
     @staticmethod
     def list_platform_types(db: Session) -> list[ObjectTypeOut]:
+        ensure_platform_types(db)
         types = ObjectTypeRepository.list_platform(db)
         attrs_map = AttributeDefinitionRepository.list_for_types(db, [t.id for t in types])
         return [_type_out(t, attrs_map.get(t.id, [])) for t in types]

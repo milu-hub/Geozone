@@ -70,6 +70,7 @@ from app.schemas.indoor import BuildingCreateRequest, ConnectorCreateRequest
 from app.schemas.object import ObjectCreateRequest
 from app.schemas.task import TaskAcceptedOut
 from app.services import professional as prof
+from app.services.cache_invalidation import invalidate_nav_cache
 from app.services.indoor import BuildingService, ConnectorService
 from app.services.object import ObjectService
 from app.services.permission import PermissionService
@@ -1036,6 +1037,7 @@ def apply_import(
                 )
                 db.add(floor)
                 db.commit()
+                invalidate_nav_cache(new_building_id)
             except Exception as exc:  # noqa: BLE001 - 单条楼层失败继续
                 db.rollback()
                 logger.warning("导入楼层失败 id=%s: %s", old_floor_id, exc)

@@ -45,6 +45,7 @@ from app.schemas.object import (
     ObjectUpdateFields,
     ObjectUpdateRequest,
 )
+from app.services.cache_invalidation import invalidate_object_write_caches
 from app.services.object import ObjectService
 
 logger = logging.getLogger("geozone.contribution")
@@ -175,7 +176,9 @@ def _require_owner(contribution: Contribution, user: User) -> None:
         raise Forbidden("只能操作自己的贡献")
 
 
-def _publish(db: Session, reviewer: User, contribution: Contribution) -> uuid.UUID:
+def _publish(
+    db: Session, reviewer: User, contribution: Contribution
+) -> tuple[uuid.UUID, uuid.UUID]:
     """审核通过：写入公共地图（public + published），并生成项目级 map_version。"""
     payload = (
         cast(dict[str, Any], contribution.payload)
@@ -233,7 +236,7 @@ def _publish(db: Session, reviewer: User, contribution: Contribution) -> uuid.UU
         ),
     )
     db.flush()
-    return object_id
+    return object_id, project_id
 
 
 class ContributionService:
@@ -334,9 +337,12 @@ class ContributionService:
             raise ContributionStatusInvalid(details={"status": contribution.status})
 
         published_object_id: uuid.UUID | None = None
+        published_project_id: uuid.UUID | None = None
         try:
             if payload.decision == ReviewDecision.APPROVE.value:
-                published_object_id = _publish(db, user, contribution)
+                published_object_id, published_project_id = _publish(
+                    db, user, contribution
+                )
                 contribution.status = ContributionStatus.PUBLISHED.value
                 contribution.reject_reason = None
             else:
@@ -357,6 +363,10 @@ class ContributionService:
         except Exception:
             db.rollback()
             raise
+        if published_object_id is not None and published_project_id is not None:
+            published_obj = ObjectRepository.get(db, published_object_id)
+            if published_obj is not None:
+                invalidate_object_write_caches(db, published_project_id, [published_obj])
         db.refresh(contribution)
         logger.info(
             "contribution reviewed id=%s decision=%s reviewer=%s status=%s object=%s",

@@ -13,11 +13,13 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import uuid
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any, cast
 
 from geoalchemy2.elements import WKBElement, WKTElement
@@ -33,6 +35,7 @@ from app.core.exceptions import (
     RouteNotFound,
     ValidationFailed,
 )
+from app.core.redis import NAV_CACHE_TTL, cache_get, cache_set, nav_graph_key
 from app.models.enums import (
     ObjectStatus,
     OpeningStatus,
@@ -115,6 +118,204 @@ class _NavDataset:
     roads: list[tuple[Road, MapObject]]
     floors_by_id: dict[uuid.UUID, Floor]
     levels_by_building: dict[uuid.UUID, dict[int, Floor]]
+
+
+_NAV_CACHE_VERSION = 1
+
+
+def _geom_wkt(value: object | None) -> str | None:
+    if value is None:
+        return None
+    try:
+        return to_shape(cast("WKBElement | WKTElement", value)).wkt
+    except Exception:  # noqa: BLE001 - 损坏几何按空处理
+        return None
+
+
+def _encode_indoor(rows: IndoorRows) -> dict[str, Any]:
+    return {
+        "v": _NAV_CACHE_VERSION,
+        "floors": [
+            {
+                "id": str(floor.id),
+                "building_id": str(floor.building_id),
+                "level_index": int(floor.level_index),
+                "height_m": float(floor.height_m) if floor.height_m is not None else None,
+                "anchor": dict(floor.anchor) if isinstance(floor.anchor, dict) else {},
+            }
+            for floor in rows.floors
+        ],
+        "spaces": [
+            {
+                "object_id": str(space.object_id),
+                "floor_id": str(space.floor_id),
+                "geom": _geom_wkt(obj.local_geom),
+            }
+            for space, obj in rows.spaces
+        ],
+        "doors": [
+            {
+                "object_id": str(door.object_id),
+                "floor_id": str(door.floor_id),
+                "space_a_id": str(door.space_a_id) if door.space_a_id is not None else None,
+                "space_b_id": str(door.space_b_id) if door.space_b_id is not None else None,
+                "opening_status": door.opening_status,
+                "is_entrance": bool(door.is_entrance),
+                "geom": _geom_wkt(obj.local_geom),
+            }
+            for door, obj in rows.doors
+        ],
+        "connections": [
+            {
+                "floor_id": str(connection.floor_id),
+                "space_a_id": str(connection.space_a_id),
+                "space_b_id": str(connection.space_b_id),
+                "is_open": bool(connection.is_open),
+            }
+            for connection in rows.connections
+        ],
+        "connectors": [
+            {
+                "object_id": str(connector.object_id),
+                "building_id": str(connector.building_id),
+                "connector_type": connector.connector_type,
+                "floor_ids": [int(level) for level in (connector.floor_ids or [])],
+                "positions": (
+                    connector.positions if isinstance(connector.positions, list) else None
+                ),
+                "from_pos": (
+                    connector.from_pos if isinstance(connector.from_pos, dict) else None
+                ),
+                "to_pos": (
+                    connector.to_pos if isinstance(connector.to_pos, dict) else None
+                ),
+                "bidirectional": bool(connector.bidirectional),
+                "is_open": bool(connector.is_open),
+                "accessible": bool(connector.accessible),
+            }
+            for connector, _obj in rows.connectors
+        ],
+    }
+
+
+def _decode_indoor(raw: str) -> IndoorRows:
+    data = json.loads(raw)
+    if not isinstance(data, dict) or data.get("v") != _NAV_CACHE_VERSION:
+        raise ValueError("unsupported nav cache version")
+
+    def opt_uuid(value: object) -> uuid.UUID | None:
+        return uuid.UUID(str(value)) if value is not None else None
+
+    floors = [
+        SimpleNamespace(
+            id=uuid.UUID(str(item["id"])),
+            building_id=uuid.UUID(str(item["building_id"])),
+            level_index=int(item["level_index"]),
+            height_m=item.get("height_m"),
+            anchor=dict(item.get("anchor") or {}),
+        )
+        for item in cast(list[dict[str, Any]], data.get("floors") or [])
+    ]
+    spaces = [
+        (
+            SimpleNamespace(
+                object_id=uuid.UUID(str(item["object_id"])),
+                floor_id=uuid.UUID(str(item["floor_id"])),
+            ),
+            SimpleNamespace(
+                local_geom=WKTElement(item["geom"], srid=0) if item.get("geom") else None
+            ),
+        )
+        for item in cast(list[dict[str, Any]], data.get("spaces") or [])
+    ]
+    doors = [
+        (
+            SimpleNamespace(
+                object_id=uuid.UUID(str(item["object_id"])),
+                floor_id=uuid.UUID(str(item["floor_id"])),
+                space_a_id=opt_uuid(item.get("space_a_id")),
+                space_b_id=opt_uuid(item.get("space_b_id")),
+                opening_status=item.get("opening_status"),
+                is_entrance=bool(item.get("is_entrance")),
+            ),
+            SimpleNamespace(
+                local_geom=WKTElement(item["geom"], srid=0) if item.get("geom") else None
+            ),
+        )
+        for item in cast(list[dict[str, Any]], data.get("doors") or [])
+    ]
+    connections = [
+        SimpleNamespace(
+            floor_id=uuid.UUID(str(item["floor_id"])),
+            space_a_id=uuid.UUID(str(item["space_a_id"])),
+            space_b_id=uuid.UUID(str(item["space_b_id"])),
+            is_open=bool(item.get("is_open")),
+        )
+        for item in cast(list[dict[str, Any]], data.get("connections") or [])
+    ]
+    connectors = [
+        (
+            SimpleNamespace(
+                object_id=uuid.UUID(str(item["object_id"])),
+                building_id=uuid.UUID(str(item["building_id"])),
+                connector_type=item.get("connector_type"),
+                floor_ids=[int(level) for level in (item.get("floor_ids") or [])],
+                positions=item.get("positions"),
+                from_pos=item.get("from_pos"),
+                to_pos=item.get("to_pos"),
+                bidirectional=bool(item.get("bidirectional")),
+                is_open=bool(item.get("is_open")),
+                accessible=bool(item.get("accessible")),
+            ),
+            SimpleNamespace(),
+        )
+        for item in cast(list[dict[str, Any]], data.get("connectors") or [])
+    ]
+    return IndoorRows(
+        floors=cast("list[Any]", floors),
+        spaces=cast("list[Any]", spaces),
+        doors=cast("list[Any]", doors),
+        connections=cast("list[Any]", connections),
+        connectors=cast("list[Any]", connectors),
+    )
+
+
+def _load_indoor_cached(db: Session, building_ids: list[uuid.UUID]) -> IndoorRows:
+    """按建筑缓存室内导航数据（nav:pub:building:{id}，TTL 60min）。"""
+    if not building_ids:
+        return IndoorRows(floors=[], spaces=[], doors=[], connections=[], connectors=[])
+    floors: list[Any] = []
+    spaces: list[Any] = []
+    doors: list[Any] = []
+    connections: list[Any] = []
+    connectors: list[Any] = []
+    for building_id in building_ids:
+        key = nav_graph_key(str(building_id))
+        rows: IndoorRows | None = None
+        cached_raw = cache_get(key)
+        if cached_raw is not None:
+            try:
+                rows = _decode_indoor(cached_raw)
+            except Exception:  # noqa: BLE001 - 缓存损坏按 miss 回源
+                rows = None
+        if rows is None:
+            rows = NavigationRepository.load_indoor(db, [building_id])
+            try:
+                cache_set(key, json.dumps(_encode_indoor(rows), ensure_ascii=False), NAV_CACHE_TTL)
+            except Exception:  # noqa: BLE001 - 缓存写入失败不影响规划
+                logger.warning("写入导航图缓存失败 building_id=%s", building_id)
+        floors.extend(rows.floors)
+        spaces.extend(rows.spaces)
+        doors.extend(rows.doors)
+        connections.extend(rows.connections)
+        connectors.extend(rows.connectors)
+    return IndoorRows(
+        floors=floors,
+        spaces=spaces,
+        doors=doors,
+        connections=connections,
+        connectors=connectors,
+    )
 
 
 def _point_from_geom(value: object | None) -> tuple[float, float] | None:
@@ -218,7 +419,7 @@ def _load_dataset(
     else:
         road_visible = object_visible
 
-    indoor = NavigationRepository.load_indoor(db, list(building_ids))
+    indoor = _load_indoor_cached(db, list(building_ids))
     roads = NavigationRepository.load_roads(db, list(scope_projects), road_visible)
     floors_by_id: dict[uuid.UUID, Floor] = {}
     levels_by_building: dict[uuid.UUID, dict[int, Floor]] = {}

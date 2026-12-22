@@ -63,6 +63,10 @@ from app.schemas.indoor import (
 )
 from app.schemas.object import ObjectCreateRequest, ObjectOut, ObjectUpdateRequest
 from app.services import professional as prof
+from app.services.cache_invalidation import (
+    invalidate_nav_cache,
+    invalidate_object_write_caches,
+)
 from app.services.object import ObjectService
 from app.services.object_snapshot import build_snapshot
 from app.services.permission import PermissionService
@@ -357,6 +361,7 @@ class BuildingService:
         except Exception:
             db.rollback()
             raise
+        invalidate_object_write_caches(db, project_id, [obj])
         return BuildingService._building_out(db, user, obj, building)
 
     @staticmethod
@@ -404,6 +409,7 @@ class FloorService:
             raise LevelIndexDuplicated(
                 details={"building_id": str(building_id), "level_index": payload.level_index}
             ) from exc
+        invalidate_nav_cache(building_id)
         return _floor_out(floor)
 
     @staticmethod
@@ -479,6 +485,7 @@ class FloorService:
         if new_level is not None:
             _shift_connector_levels(db, floor.building_id, old_level, new_level)
         db.commit()
+        invalidate_nav_cache(floor.building_id)
         db.expire_all()
         fresh = FloorRepository.get(db, floor_id)
         if fresh is None:
@@ -506,6 +513,7 @@ class FloorService:
         floor.updated_at = datetime.now(UTC)
         task_id = str(new_uuid())
         db.commit()
+        invalidate_nav_cache(floor.building_id)
         state = build_task_state(
             task_id,
             kind="floor_reanchor",
@@ -549,6 +557,7 @@ class FloorService:
         floor.deleted_at = datetime.now(UTC)
         floor.updated_at = datetime.now(UTC)
         db.commit()
+        invalidate_nav_cache(floor.building_id)
 
 
 def recompute_floor_geoms(
@@ -582,6 +591,8 @@ def recompute_floor_geoms(
             transformed = local_to_wgs84(floor.anchor, local_shape)
             obj.geom = WKTElement(transformed.wkt, srid=4326)
         db.commit()
+        if objects:
+            invalidate_object_write_caches(db, uuid.UUID(project_id), list(objects))
         state.update(
             status="done", progress=100, result={"updated": len(objects)}, error=None
         )
@@ -720,6 +731,7 @@ class ConnectionService:
         )
         ConnectionRepository.add(db, connection)
         db.commit()
+        invalidate_nav_cache(floor.building_id)
         return _connection_out(connection)
 
     @staticmethod
@@ -739,11 +751,12 @@ class ConnectionService:
         connection = ConnectionRepository.get(db, connection_id)
         if connection is None:
             raise NotFound("连接不存在")
-        _, _, _, project = _load_floor_ctx(db, connection.floor_id)
+        floor, _, _, project = _load_floor_ctx(db, connection.floor_id)
         PermissionService.require_project(db, project, user, PermissionLevel.EDIT.value)
         if payload.is_open is not None:
             connection.is_open = payload.is_open
         db.commit()
+        invalidate_nav_cache(floor.building_id)
         return _connection_out(connection)
 
     @staticmethod
@@ -751,10 +764,11 @@ class ConnectionService:
         connection = ConnectionRepository.get(db, connection_id)
         if connection is None:
             raise NotFound("连接不存在")
-        _, _, _, project = _load_floor_ctx(db, connection.floor_id)
+        floor, _, _, project = _load_floor_ctx(db, connection.floor_id)
         PermissionService.require_project(db, project, user, PermissionLevel.EDIT.value)
         db.delete(connection)
         db.commit()
+        invalidate_nav_cache(floor.building_id)
 
 
 # ---------------------------------------------------------------------------
@@ -822,6 +836,7 @@ class ConnectorService:
         fresh_obj = ObjectRepository.get(db, out.id)
         if fresh_connector is None or fresh_obj is None:
             raise NotFound("连接器不存在")
+        invalidate_object_write_caches(db, project.id, [fresh_obj])
         return _connector_out(fresh_connector, fresh_obj)
 
     @staticmethod
@@ -914,4 +929,5 @@ class ConnectorService:
         fresh_obj = ObjectRepository.get(db, connector.object_id)
         if fresh_connector is None or fresh_obj is None:
             raise NotFound("连接器不存在")
+        invalidate_object_write_caches(db, project.id, [fresh_obj])
         return _connector_out(fresh_connector, fresh_obj)

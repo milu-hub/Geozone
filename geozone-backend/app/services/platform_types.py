@@ -1,8 +1,9 @@
-"""平台预置对象类型：室内相关系统类型（building/space/door 等）按需幂等创建。
+"""平台预置对象类型：室内相关系统类型种子与按需幂等创建。
 
-详细设计未给出平台预置清单（概要 4.4 允许平台模板），室内接口 9.1/10.1/10.3/10.5
-需要一个可挂靠的 object_type；此处按 code 懒创建平台级类型（project_id IS NULL,
-is_system=true），重复调用无副作用。
+平台预置清单（project_id IS NULL, is_system=true）：building / building_entrance /
+space / door / connector（详细设计 4.1 室内模块与接口 7.1/9.1/10.1/10.3/10.5）。
+- 启动时与 GET /object-types/platform 调用 ensure_platform_types 幂等建齐；
+- 室内接口仍可经 ensure_platform_type 单类型懒创建（并发用事务级 advisory lock 串行化）。
 """
 
 from __future__ import annotations
@@ -29,6 +30,47 @@ def find_platform_type(db: Session, code: str) -> ObjectType | None:
             ObjectType.deleted_at.is_(None),
         )
     )
+
+
+def ensure_platform_types(db: Session, *, commit: bool = True) -> int:
+    """幂等补齐全部平台预置类型；返回本次新建数量。"""
+    existing_codes = set(
+        db.scalars(
+            select(ObjectType.code).where(
+                ObjectType.project_id.is_(None), ObjectType.deleted_at.is_(None)
+            )
+        ).all()
+    )
+    if set(PLATFORM_INDOOR_TYPES) <= existing_codes:
+        return 0
+    db.execute(text("SELECT pg_advisory_xact_lock(hashtext('geozone_platform_object_types'))"))
+    existing_codes = set(
+        db.scalars(
+            select(ObjectType.code).where(
+                ObjectType.project_id.is_(None), ObjectType.deleted_at.is_(None)
+            )
+        ).all()
+    )
+    created = 0
+    for code, (name, geometry_kind) in PLATFORM_INDOOR_TYPES.items():
+        if code in existing_codes:
+            continue
+        db.add(
+            ObjectType(
+                project_id=None,
+                code=code,
+                name=name,
+                geometry_kind=geometry_kind,
+                is_system=True,
+            )
+        )
+        created += 1
+    if created:
+        if commit:
+            db.commit()
+        else:
+            db.flush()
+    return created
 
 
 def ensure_platform_type(db: Session, code: str) -> ObjectType:

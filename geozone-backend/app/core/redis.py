@@ -148,3 +148,36 @@ def cache_incr(key: str, ttl_seconds: int) -> int | None:
         return int(value)
     except RedisError:
         return None
+
+
+# ---- 业务缓存 TTL（详细设计 6.2）----
+
+OBJECT_CACHE_TTL = 600
+PROJECT_CHUNK_CACHE_TTL = 300
+PERMISSION_CACHE_TTL = 300
+NAV_CACHE_TTL = 3600
+
+
+# ---- 按模式清理（失效链路；Redis 不可用时吞掉异常，TTL 兜底）----
+
+
+def cache_delete_pattern(pattern: str) -> int:
+    """SCAN 匹配并批量删除（避免 KEYS 阻塞）；Redis 不可用返回 0。"""
+    try:
+        client = get_redis_client()
+        deleted = 0
+        batch: list[str] = []
+        for key in client.scan_iter(match=pattern, count=500):
+            batch.append(str(key))
+            if len(batch) >= 200:
+                deleted += int(client.delete(*batch))
+                batch.clear()
+        if batch:
+            deleted += int(client.delete(*batch))
+        return deleted
+    except RedisError:
+        return 0
+
+
+def cache_delete_prefix(prefix: str) -> int:
+    return cache_delete_pattern(f"{prefix}*")

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import uuid
 from datetime import UTC, datetime
@@ -21,7 +22,17 @@ from app.core.exceptions import (
     ObjectVersionConflict,
     ValidationFailed,
 )
-from app.models.enums import EditAction, PermissionLevel
+from app.core.redis import (
+    OBJECT_CACHE_TTL,
+    PROJECT_CHUNK_CACHE_TTL,
+    bbox_hash,
+    cache_get,
+    cache_set,
+    group_object_cache_key,
+    object_cache_key,
+    project_bbox_cache_key,
+)
+from app.models.enums import EditAction, PermissionLevel, Visibility
 from app.models.governance import EditLog, ObjectVersion
 from app.models.indoor import Floor
 from app.models.map import AttributeDefinition, MapLayer, MapObject, ObjectType, Region
@@ -40,6 +51,7 @@ from app.schemas.object import (
     ObjectUpdateRequest,
 )
 from app.services import professional as prof
+from app.services.cache_invalidation import invalidate_object_write_caches
 from app.services.object_guards import check_object_deletable
 from app.services.object_lock import ObjectLockService
 from app.services.object_snapshot import apply_snapshot, build_snapshot
@@ -350,6 +362,40 @@ class ObjectService:
         )
         parsed_bbox = _parse_bbox(bbox) if bbox else None
         parsed_since = _parse_dt(updated_since) if updated_since else None
+        query_parts = (
+            parsed_bbox,
+            floor_id,
+            type_value,
+            layer_id,
+            region_id,
+            q,
+            parsed_since,
+            page,
+            page_size,
+        )
+        cache_key: str | None = None
+        if project_role is not None:
+            cache_seed = f"project:{project_id}|" + "|".join(
+                str(part) for part in query_parts
+            )
+            cache_key = project_bbox_cache_key(
+                str(project.workspace_id), bbox_hash(cache_seed)
+            )
+            cached_raw = cache_get(cache_key)
+            if cached_raw is not None:
+                try:
+                    cached_payload = json.loads(cached_raw)
+                    cached_chunk = ObjectChunkOut.model_validate(cached_payload["chunk"])
+                    cached_etag = str(cached_payload["etag"])
+                    cached_total = int(cached_payload["total"])
+                    if if_none_match:
+                        candidates = [part.strip() for part in if_none_match.split(",")]
+                        if "*" in candidates or cached_etag in candidates:
+                            return None, cached_etag, cached_total, True
+                    return cached_chunk, cached_etag, cached_total, False
+                except Exception:  # noqa: BLE001 - 缓存损坏按 miss 回源
+                    pass
+
         flt = ChunkFilter(
             bbox=parsed_bbox,
             floor_id=floor_id,
@@ -367,15 +413,7 @@ class ObjectService:
         seed = "|".join(
             str(part)
             for part in (
-                parsed_bbox,
-                floor_id,
-                type_value,
-                layer_id,
-                region_id,
-                q,
-                parsed_since,
-                page,
-                page_size,
+                *query_parts,
                 total,
                 max_version,
                 max_updated,
@@ -399,6 +437,19 @@ class ObjectService:
             total=total,
             next_since=next_since,
         )
+        if cache_key is not None:
+            cache_set(
+                cache_key,
+                json.dumps(
+                    {
+                        "chunk": chunk.model_dump(mode="json"),
+                        "etag": etag,
+                        "total": total,
+                    },
+                    ensure_ascii=False,
+                ),
+                PROJECT_CHUNK_CACHE_TTL,
+            )
         return chunk, etag, total, False
 
     # ---- 8.2 创建 ----
@@ -537,6 +588,7 @@ class ObjectService:
         except Exception:
             db.rollback()
             raise
+        invalidate_object_write_caches(db, project_id, [obj])
         return _object_out(db, obj)
 
     # ---- 8.3 单对象 ----
@@ -547,7 +599,27 @@ class ObjectService:
         if obj is None:
             raise NotFound("对象不存在")
         PermissionService.require_object(db, obj, user, PermissionLevel.VIEW.value)
-        return _object_out(db, obj), f'"{obj.version}"'
+        project = ProjectRepository.get(db, obj.project_id)
+        cache_key: str | None = None
+        if project is not None:
+            if obj.visibility == Visibility.PRIVATE.value:
+                cache_key = object_cache_key(str(user.id), str(obj.id))
+            else:
+                cache_key = group_object_cache_key(
+                    str(project.workspace_id), str(obj.id)
+                )
+        if cache_key is not None:
+            cached_raw = cache_get(cache_key)
+            if cached_raw is not None:
+                try:
+                    cached_out = ObjectOut.model_validate_json(cached_raw)
+                    return cached_out, f'"{cached_out.version}"'
+                except Exception:  # noqa: BLE001 - 缓存损坏按 miss 回源
+                    pass
+        out = _object_out(db, obj)
+        if cache_key is not None:
+            cache_set(cache_key, out.model_dump_json(), OBJECT_CACHE_TTL)
+        return out, f'"{obj.version}"'
 
     # ---- 8.4 更新 ----
 
@@ -755,6 +827,7 @@ class ObjectService:
             db.rollback()
             raise
         db.refresh(obj)
+        invalidate_object_write_caches(db, obj.project_id, [obj])
         return _object_out(db, obj)
 
     # ---- 8.5 删除 ----
@@ -790,6 +863,7 @@ class ObjectService:
             ),
         )
         db.commit()
+        invalidate_object_write_caches(db, obj.project_id, [obj])
 
     # ---- 8.6 版本历史 ----
 
@@ -886,4 +960,5 @@ class ObjectService:
             db.rollback()
             raise
         db.refresh(obj)
+        invalidate_object_write_caches(db, obj.project_id, [obj])
         return _object_out(db, obj)

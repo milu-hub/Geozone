@@ -29,6 +29,7 @@ from app.repositories.region import RegionRepository
 from app.repositories.user import UserRepository
 from app.repositories.workspace import WorkspaceRepository
 from app.schemas.permission import PermissionCreateRequest, PermissionOut
+from app.services.cache_invalidation import invalidate_workspace_permission_cache
 from app.services.permission import PermissionService
 
 logger = logging.getLogger("geozone.permission")
@@ -89,6 +90,13 @@ def _require_manage(db: Session, user: User, resource: Resource) -> None:
         PermissionService.require_layer(db, resource, user, level)
     else:
         PermissionService.require_object(db, resource, user, level)
+
+
+def _resource_workspace_id(db: Session, resource: Resource) -> uuid.UUID | None:
+    if isinstance(resource, MapProject):
+        return resource.workspace_id
+    project = ProjectRepository.get(db, resource.project_id)
+    return project.workspace_id if project is not None else None
 
 
 def _names_for(
@@ -192,6 +200,9 @@ class SharingService:
             db.rollback()
             raise PermissionRedundant() from exc
         db.refresh(permission)
+        workspace_id = _resource_workspace_id(db, resource)
+        if workspace_id is not None:
+            invalidate_workspace_permission_cache(workspace_id)
         logger.info(
             "acl grant permission_id=%s resource=%s/%s grantee=%s:%s level=%s by=%s",
             permission.id,
@@ -233,6 +244,9 @@ class SharingService:
         _require_manage(db, user, resource)
         PermissionRepository.delete(db, permission)
         db.commit()
+        workspace_id = _resource_workspace_id(db, resource)
+        if workspace_id is not None:
+            invalidate_workspace_permission_cache(workspace_id)
         logger.info(
             "acl revoke permission_id=%s resource=%s/%s grantee=%s:%s level=%s by=%s",
             permission_id,

@@ -1,18 +1,27 @@
 """权限判定：工作空间角色基线 + 显式 ACL + 资源创建者（详细设计 7.2）。
 
 级别序：view < edit < manage；工作空间角色映射：viewer=view, editor=edit, owner=manage。
-结果未做 Redis 缓存：权限判定实时查库，ACL 写入（16.x）立即生效；
-避免成员角色变更/删除时缓存失效链路不完整导致脏权限。
+结果缓存 auth:g:{ws}:perm:{hash}（TTL 5min，详细设计 6.2）：
+- 缓存键含资源类型/资源 ID/用户 ID，按资源所属工作空间分片；
+- 权限写入、成员角色变更、对象可见性/归属变更后按工作空间前缀失效（cache_invalidation）；
+- Redis 不可用时读路径降级直查 DB。
 """
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 
 from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from app.core.exceptions import Forbidden, NotFound
+from app.core.redis import (
+    PERMISSION_CACHE_TTL,
+    cache_get,
+    cache_set,
+    permission_cache_key,
+)
 from app.models.enums import (
     ObjectStatus,
     PermissionLevel,
@@ -53,6 +62,36 @@ def _best_role(levels: list[str]) -> str | None:
         return None
     best = max(levels, key=lambda level: LEVEL_RANK[level])
     return LEVEL_ROLE[best]
+
+
+_NONE_ROLE = "__none__"
+
+
+def _role_cache_key(
+    workspace_id: uuid.UUID,
+    resource_type: str,
+    resource_id: uuid.UUID,
+    user_id: uuid.UUID,
+) -> str:
+    digest = hashlib.sha1(
+        f"{resource_type}:{resource_id}:{user_id}".encode()
+    ).hexdigest()[:24]
+    return permission_cache_key(str(workspace_id), digest)
+
+
+def _cached_role(key: str) -> tuple[bool, str | None]:
+    raw = cache_get(key)
+    if raw is None:
+        return False, None
+    if raw == _NONE_ROLE:
+        return True, None
+    if raw not in LEVEL_ROLE:
+        return False, None
+    return True, raw
+
+
+def _store_role(key: str, role: str | None) -> None:
+    cache_set(key, role if role is not None else _NONE_ROLE, PERMISSION_CACHE_TTL)
 
 
 class PermissionService:
@@ -104,18 +143,37 @@ class PermissionService:
         acl_levels_map: dict[uuid.UUID, list[str]] | None = None,
     ) -> dict[uuid.UUID, str]:
         """批量计算用户在项目上的有效角色（owner/editor/viewer），无权限的项目不返回。"""
+        if not projects:
+            return {}
+        cache_keys = {
+            project.id: _role_cache_key(
+                project.workspace_id, ResourceType.PROJECT.value, project.id, user_id
+            )
+            for project in projects
+        }
+        result: dict[uuid.UUID, str] = {}
+        misses: list[MapProject] = []
+        for project in projects:
+            hit, cached = _cached_role(cache_keys[project.id])
+            if hit:
+                if cached is not None:
+                    result[project.id] = cached
+            else:
+                misses.append(project)
+        if not misses:
+            return result
+
         if workspace_roles is None:
             workspace_roles = PermissionService.user_workspace_roles(db, user_id)
         if acl_levels_map is None:
             acl_levels_map = PermissionRepository.project_levels_map(
                 db,
-                [project.id for project in projects],
+                [project.id for project in misses],
                 user_id,
                 list(workspace_roles),
             )
 
-        result: dict[uuid.UUID, str] = {}
-        for project in projects:
+        for project in misses:
             levels: list[str] = []
             if project.created_by == user_id:
                 levels.append(PermissionLevel.MANAGE.value)
@@ -126,6 +184,7 @@ class PermissionService:
             role = _best_role(levels)
             if role is not None:
                 result[project.id] = role
+            _store_role(cache_keys[project.id], role)
         return result
 
     @staticmethod
@@ -149,9 +208,20 @@ class PermissionService:
     @staticmethod
     def region_role(db: Session, region: Region, user: User) -> str | None:
         """区域有效角色：显式 ACL（区域）+ 所属项目权限。"""
+        project = ProjectRepository.get(db, region.project_id)
+        cache_key = (
+            _role_cache_key(
+                project.workspace_id, ResourceType.REGION.value, region.id, user.id
+            )
+            if project is not None
+            else None
+        )
+        if cache_key is not None:
+            hit, cached = _cached_role(cache_key)
+            if hit:
+                return cached
         workspace_roles = PermissionService.user_workspace_roles(db, user.id)
         levels: list[str] = []
-        project = ProjectRepository.get(db, region.project_id)
         if project is not None:
             role = PermissionService.project_roles(
                 db, [project], user.id, workspace_roles=workspace_roles
@@ -163,7 +233,10 @@ class PermissionService:
                 db, ResourceType.REGION.value, [region.id], user.id, list(workspace_roles)
             ).get(region.id, [])
         )
-        return _best_role(levels)
+        role = _best_role(levels)
+        if cache_key is not None:
+            _store_role(cache_key, role)
+        return role
 
     @staticmethod
     def require_region(db: Session, region: Region, user: User, level: str) -> str:
@@ -178,9 +251,20 @@ class PermissionService:
     @staticmethod
     def layer_role(db: Session, layer: MapLayer, user: User) -> str | None:
         """图层有效角色：显式 ACL（图层）+ 所属项目权限。"""
+        project = ProjectRepository.get(db, layer.project_id)
+        cache_key = (
+            _role_cache_key(
+                project.workspace_id, ResourceType.LAYER.value, layer.id, user.id
+            )
+            if project is not None
+            else None
+        )
+        if cache_key is not None:
+            hit, cached = _cached_role(cache_key)
+            if hit:
+                return cached
         workspace_roles = PermissionService.user_workspace_roles(db, user.id)
         levels: list[str] = []
-        project = ProjectRepository.get(db, layer.project_id)
         if project is not None:
             role = PermissionService.project_roles(
                 db, [project], user.id, workspace_roles=workspace_roles
@@ -192,7 +276,10 @@ class PermissionService:
                 db, ResourceType.LAYER.value, [layer.id], user.id, list(workspace_roles)
             ).get(layer.id, [])
         )
-        return _best_role(levels)
+        role = _best_role(levels)
+        if cache_key is not None:
+            _store_role(cache_key, role)
+        return role
 
     @staticmethod
     def require_layer(db: Session, layer: MapLayer, user: User, level: str) -> str:
@@ -209,6 +296,18 @@ class PermissionService:
     @staticmethod
     def object_role(db: Session, obj: MapObject, user: User) -> str | None:
         """对象有效角色：owner / 显式 ACL（对象/区域/图层）/ 项目权限 / public+published。"""
+        project = ProjectRepository.get(db, obj.project_id)
+        cache_key = (
+            _role_cache_key(
+                project.workspace_id, ResourceType.OBJECT.value, obj.id, user.id
+            )
+            if project is not None
+            else None
+        )
+        if cache_key is not None:
+            hit, cached = _cached_role(cache_key)
+            if hit:
+                return cached
         workspace_roles = PermissionService.user_workspace_roles(db, user.id)
         levels: list[str] = []
 
@@ -220,7 +319,6 @@ class PermissionService:
         ):
             levels.append(PermissionLevel.VIEW.value)
 
-        project = ProjectRepository.get(db, obj.project_id)
         if project is not None:
             project_roles = PermissionService.project_roles(
                 db, [project], user.id, workspace_roles=workspace_roles
@@ -247,7 +345,10 @@ class PermissionService:
                     db, ResourceType.LAYER.value, [obj.layer_id], user.id, workspace_ids
                 ).get(obj.layer_id, [])
             )
-        return _best_role(levels)
+        role = _best_role(levels)
+        if cache_key is not None:
+            _store_role(cache_key, role)
+        return role
 
     @staticmethod
     def require_object(
